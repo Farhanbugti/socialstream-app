@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:webview_flutter/webview_flutter.dart';
@@ -61,6 +62,8 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
   final CoinEngine _engine = CoinEngine();
   final TextEditingController _voucherController = TextEditingController();
   late final WebViewController _webController;
+  Timer? _urlPollTimer;
+  String _lastPolledUrl = '';
   int _selectedIndex = 0;
   bool _showSyncDrawer = false;
   bool _isLoadingPage = true;
@@ -103,30 +106,62 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
   @override
   void initState() {
     super.initState();
+    _engine.onAutoClaimed = (res) {
+      if (!mounted) return;
+      if (res.creator != null) {
+        _webController.loadRequest(Uri.parse(res.creator!.targetUrl));
+      }
+      _showSnack(
+        res.transferred && res.fromHandle.isNotEmpty
+            ? '+${res.gained} Coins auto-deposited from ${res.fromHandle}!'
+            : '+${res.gained} Coins auto-deposited to your wallet!',
+      );
+    };
+
     _webController = WebViewController()
       ..setJavaScriptMode(JavaScriptMode.unrestricted)
       ..setBackgroundColor(const Color(0xFF0B0B0F))
       ..setNavigationDelegate(
         NavigationDelegate(
           onPageStarted: (url) {
-            _engine.updateVideoFormat(_active.name, url);
+            _lastPolledUrl = url;
+            _engine.onWebUrlUpdated(_active.name, url);
             if (mounted) setState(() => _isLoadingPage = true);
           },
           onPageFinished: (url) {
-            _engine.updateVideoFormat(_active.name, url);
+            _lastPolledUrl = url;
+            _engine.onWebUrlUpdated(_active.name, url);
             if (mounted) setState(() => _isLoadingPage = false);
             _autoDetectProfileFromUrl(url);
           },
         ),
       );
     _bootPlatform(_active.name);
+    _startSpaUrlWatcher();
+  }
+
+  void _startSpaUrlWatcher() {
+    _urlPollTimer?.cancel();
+    _urlPollTimer = Timer.periodic(const Duration(seconds: 2), (_) async {
+      try {
+        final currentUrl = await _webController.currentUrl();
+        if (currentUrl != null &&
+            currentUrl.isNotEmpty &&
+            currentUrl != _lastPolledUrl) {
+          _lastPolledUrl = currentUrl;
+          await _engine.onWebUrlUpdated(_active.name, currentUrl);
+          await _autoDetectProfileFromUrl(currentUrl);
+        }
+      } catch (_) {}
+    });
   }
 
   Future<void> _bootPlatform(String platformName) async {
     await _engine.init(initialPlatform: platformName);
     final creator = _engine.activeCreator;
     final target = creator?.targetUrl ?? _active.url;
-    _engine.updateVideoFormat(platformName, target);
+    _lastPolledUrl = target;
+    await _engine.onWebUrlUpdated(platformName, target);
     _webController.loadRequest(Uri.parse(target));
   }
 
@@ -215,7 +250,8 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
     final pName = _platforms[index].name;
     final creator = await _engine.loadPoolForPlatform(pName);
     final target = creator?.targetUrl ?? _platforms[index].url;
-    _engine.updateVideoFormat(pName, target);
+    _lastPolledUrl = target;
+    await _engine.onWebUrlUpdated(pName, target);
     _webController.loadRequest(Uri.parse(target));
   }
 
@@ -288,7 +324,7 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
                   ),
                   const SizedBox(height: 6),
                   const Text(
-                    'Coins circulate directly between users: earn by engaging, or top up to keep your synced accounts LIVE.',
+                    'Coins circulate directly between users: earn by watching videos, or top up to keep your synced accounts LIVE.',
                     style: TextStyle(fontSize: 11.5, color: Colors.white60),
                   ),
                   const SizedBox(height: 12),
@@ -416,6 +452,7 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
 
   @override
   void dispose() {
+    _urlPollTimer?.cancel();
     _voucherController.dispose();
     _engine.dispose();
     super.dispose();
@@ -442,7 +479,10 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
                         backgroundColor: Colors.transparent,
                       ),
                     Expanded(
-                      child: WebViewWidget(controller: _webController),
+                      child: Listener(
+                        onPointerDown: (_) => _engine.registerWebInteraction(),
+                        child: WebViewWidget(controller: _webController),
+                      ),
                     ),
                   ],
                 ),
@@ -549,6 +589,12 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
 
   Widget _buildSyncDrawer() {
     final userLive = _engine.isUserLiveInPool;
+    final statusLabel = userLive
+        ? 'LIVE (Sharing Coins)'
+        : (_engine.coins >= CoinEngine.minPoolCoins && !_engine.autoCircle
+            ? 'Tap Circle: OFF to go LIVE'
+            : 'Need 30 Coins');
+
     return Material(
       color: const Color(0xFF14141C),
       elevation: 12,
@@ -620,7 +666,7 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
             ),
             const SizedBox(height: 8),
             Text(
-              'Trust: ${_engine.trustScore}%  •  Active Creators: ${_engine.liveCreatorsCount}  •  Status: ${userLive ? 'LIVE (Sharing Coins)' : 'Need 30 Coins'}',
+              'Trust: ${_engine.trustScore}%  •  Creators: ${_engine.liveCreatorsCount}  •  $statusLabel',
               style: const TextStyle(fontSize: 11, color: Colors.white60),
             ),
             const Divider(height: 16, color: Colors.white12),
@@ -673,6 +719,10 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
 
   Widget _buildFloatingEarningPill(bool isNegative) {
     final modeTag = _engine.isShortVideo ? 'Short' : 'Long';
+    final subStatusText = _engine.isWatchingEligibleContent
+        ? '$modeTag ${_engine.watchSeconds}/${_engine.targetSeconds}s • ${_engine.multiplier}x'
+        : 'Open a video to earn';
+
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
       decoration: BoxDecoration(
@@ -709,11 +759,11 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
                   ],
                 ),
                 Text(
-                  '$modeTag ${_engine.watchSeconds}/${_engine.targetSeconds}s • ${_engine.multiplier}x',
+                  subStatusText,
                   style: TextStyle(
                     fontSize: 10.5,
                     fontWeight: FontWeight.w600,
-                    color: _active.accent,
+                    color: _engine.isWatchingEligibleContent ? _active.accent : Colors.white54,
                   ),
                 ),
               ],
@@ -746,17 +796,13 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
             onTap: _engine.sessionReward > 0
                 ? () async {
                     final res = await _engine.claimCurrentSession(_active.name);
-                    final nextCreator = res['creator'] as PoolCreator?;
-                    final transferred = res['transferred'] as bool? ?? false;
-                    final gained = res['gained'] as int? ?? 0;
-                    final fromHandle = res['fromHandle'] as String? ?? '';
-                    if (nextCreator != null) {
-                      _webController.loadRequest(Uri.parse(nextCreator.targetUrl));
+                    if (res.creator != null) {
+                      _webController.loadRequest(Uri.parse(res.creator!.targetUrl));
                     }
                     _showSnack(
-                      transferred && fromHandle.isNotEmpty
-                          ? '+$gained Coins transferred from $fromHandle!'
-                          : '+$gained Coins earned! Circle LIVE at 30+ Coins.',
+                      res.transferred && res.fromHandle.isNotEmpty
+                          ? '+${res.gained} Coins transferred from ${res.fromHandle}!'
+                          : '+${res.gained} Coins added to your wallet!',
                     );
                   }
                 : null,
