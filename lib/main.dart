@@ -7,7 +7,15 @@ import 'coin_engine.dart';
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   try {
-    await Firebase.initializeApp();
+    await Firebase.initializeApp(
+      options: const FirebaseOptions(
+        apiKey: 'AIzaSyBn1-VRjo43nqL3918pbNiTvW1XIf9KNY8',
+        appId: '1:1087913514045:android:7bfa79fefb313ada5f8654',
+        messagingSenderId: '1087913514045',
+        projectId: 'socialstream-live',
+        storageBucket: 'socialstream-live.firebasestorage.app',
+      ),
+    );
   } catch (_) {}
   SystemChrome.setSystemUIOverlayStyle(
     const SystemUiOverlayStyle(
@@ -123,17 +131,27 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
     if (uri == null || uri.pathSegments.isEmpty) return;
     final seg = uri.pathSegments.first;
     const ignored = {
+      'web',
+      'm',
+      'mobile',
       'watch',
       'shorts',
       'explore',
       'reel',
       'reels',
       'home',
+      'feed',
       'login',
       'accounts',
       'search',
+      'results',
       'notifications',
       'messages',
+      'trending',
+      'gaming',
+      'live',
+      'foryou',
+      'following',
       'i',
     };
     if (!ignored.contains(seg.toLowerCase()) && seg.length > 2) {
@@ -181,7 +199,6 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
           body: SafeArea(
             child: Stack(
               children: [
-                // 1. Full-Screen Native WebView Feed
                 Column(
                   children: [
                     _buildTopPlatformBar(),
@@ -196,8 +213,6 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
                     ),
                   ],
                 ),
-
-                // 2. Slide-Down Zero-Link Auto-Sync & Cloud Status Drawer
                 if (_showSyncDrawer)
                   Positioned(
                     top: 50,
@@ -205,8 +220,6 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
                     right: 10,
                     child: _buildSyncDrawer(),
                   ),
-
-                // 3. Bottom-Docked Floating Earning Pill
                 Positioned(
                   left: 12,
                   right: 12,
@@ -323,19 +336,22 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
                   'Zero-Link Auto-Sync',
                   style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
                 ),
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                  decoration: BoxDecoration(
-                    color: (_engine.isCloudSynced ? const Color(0xFF00C853) : Colors.grey)
-                        .withOpacity(0.18),
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                  child: Text(
-                    _engine.isCloudSynced ? 'Firebase Locked' : 'Local Mode',
-                    style: TextStyle(
-                      fontSize: 11,
-                      fontWeight: FontWeight.w600,
-                      color: _engine.isCloudSynced ? const Color(0xFF00E676) : Colors.white70,
+                GestureDetector(
+                  onTap: () => _engine.retryCloudSync(),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: (_engine.isCloudSynced ? const Color(0xFF00C853) : Colors.grey)
+                          .withOpacity(0.18),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Text(
+                      _engine.syncStatus,
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                        color: _engine.isCloudSynced ? const Color(0xFF00E676) : Colors.white70,
+                      ),
                     ),
                   ),
                 ),
@@ -390,7 +406,6 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
       ),
       child: Row(
         children: [
-          // Wallet Balance
           Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             mainAxisSize: MainAxisSize.min,
@@ -414,8 +429,6 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
             ],
           ),
           const Spacer(),
-
-          // 25s Gated Like Button
           _actionChip(
             label: 'Like',
             icon: _engine.likedCurrent ? Icons.thumb_up_alt : Icons.thumb_up_off_alt,
@@ -427,8 +440,6 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
             },
           ),
           const SizedBox(width: 6),
-
-          // 50s Gated Sub/Follow Button
           _actionChip(
             label: 'Sub',
             icon: _engine.subscribedCurrent ? Icons.check_circle : Icons.person_add_alt_1,
@@ -440,8 +451,6 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
             },
           ),
           const SizedBox(width: 6),
-
-          // Claim Reward Pill
           GestureDetector(
             onTap: _engine.sessionReward > 0
                 ? () async {
