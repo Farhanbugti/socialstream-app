@@ -11,6 +11,7 @@ class CoinEngine extends ChangeNotifier {
   bool likedCurrent = false;
   bool subscribedCurrent = false;
   bool isCloudSynced = false;
+  String syncStatus = 'Connecting...';
   String deviceUid = 'local';
 
   final Map<String, String> syncedHandles = {
@@ -57,39 +58,52 @@ class CoinEngine extends ChangeNotifier {
     coins = prefs.getInt('ss_coins') ?? 0;
     trustScore = prefs.getInt('ss_trust') ?? 100;
     for (final key in syncedHandles.keys) {
-      syncedHandles[key] = prefs.getString('ss_handle_$key') ?? '';
+      final saved = prefs.getString('ss_handle_$key') ?? '';
+      if (saved.toLowerCase() == '@web') {
+        syncedHandles[key] = '';
+        await prefs.remove('ss_handle_$key');
+      } else {
+        syncedHandles[key] = saved;
+      }
     }
     notifyListeners();
 
-    await _connectFirebase(prefs);
+    await retryCloudSync();
     startTimer();
   }
 
-  Future<void> _connectFirebase(SharedPreferences prefs) async {
+  Future<void> retryCloudSync() async {
+    syncStatus = 'Connecting...';
+    notifyListeners();
     try {
+      final prefs = await SharedPreferences.getInstance();
       User? user = FirebaseAuth.instance.currentUser;
       if (user == null) {
-        final cred = await FirebaseAuth.instance.signInAnonymously();
+        final cred = await FirebaseAuth.instance
+            .signInAnonymously()
+            .timeout(const Duration(seconds: 15));
         user = cred.user;
       }
       if (user != null) {
         deviceUid = user.uid;
+        notifyListeners();
+
         final docRef = FirebaseFirestore.instance.collection('users').doc(deviceUid);
-        final snap = await docRef.get();
+        final snap = await docRef.get().timeout(const Duration(seconds: 15));
 
         if (snap.exists && snap.data() != null) {
           final data = snap.data()!;
           final cloudCoins = (data['coins'] as num?)?.toInt() ?? coins;
           final cloudTrust = (data['trustScore'] as num?)?.toInt() ?? trustScore;
-          // Enforce negative balance lock from cloud even if app data was cleared
           coins = cloudCoins < coins ? cloudCoins : (cloudCoins > coins ? cloudCoins : coins);
           trustScore = cloudTrust;
           if (data['syncedHandles'] is Map) {
             final map = Map<String, dynamic>.from(data['syncedHandles']);
             for (final k in syncedHandles.keys) {
-              if ((map[k] ?? '').toString().isNotEmpty) {
-                syncedHandles[k] = map[k].toString();
-                await prefs.setString('ss_handle_$k', syncedHandles[k]!);
+              final val = (map[k] ?? '').toString();
+              if (val.isNotEmpty && val.toLowerCase() != '@web') {
+                syncedHandles[k] = val;
+                await prefs.setString('ss_handle_$k', val);
               }
             }
           }
@@ -102,13 +116,22 @@ class CoinEngine extends ChangeNotifier {
             'syncedHandles': syncedHandles,
             'createdAt': FieldValue.serverTimestamp(),
             'updatedAt': FieldValue.serverTimestamp(),
-          }, SetOptions(merge: true));
+          }, SetOptions(merge: true)).timeout(const Duration(seconds: 15));
         }
         isCloudSynced = true;
+        syncStatus = 'Firebase Locked';
         notifyListeners();
       }
-    } catch (_) {
+    } catch (e) {
       isCloudSynced = false;
+      final err = e.toString();
+      if (err.contains('permission-denied')) {
+        syncStatus = 'Rules Locked';
+      } else if (err.contains('TimeoutException') || err.contains('network')) {
+        syncStatus = 'Slow Net (Tap)';
+      } else {
+        syncStatus = 'Retry Sync';
+      }
       notifyListeners();
     }
   }
@@ -170,7 +193,9 @@ class CoinEngine extends ChangeNotifier {
 
   Future<void> updateSyncedHandle(String platform, String handle) async {
     final clean = handle.trim();
-    if (clean.isEmpty || syncedHandles[platform] == clean) return;
+    if (clean.isEmpty || clean.toLowerCase() == '@web' || syncedHandles[platform] == clean) {
+      return;
+    }
     syncedHandles[platform] = clean;
     notifyListeners();
     await _persist();
@@ -194,8 +219,10 @@ class CoinEngine extends ChangeNotifier {
           'updatedAt': FieldValue.serverTimestamp(),
         }, SetOptions(merge: true));
         isCloudSynced = true;
+        syncStatus = 'Firebase Locked';
       } catch (_) {
         isCloudSynced = false;
+        syncStatus = 'Retry Sync';
       }
       notifyListeners();
     }
