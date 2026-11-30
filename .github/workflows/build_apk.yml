@@ -31,6 +31,68 @@ jobs:
             flutter create . --platforms=android --org com.farhanbugti --project-name socialstream
           fi
 
+      - name: Generate and set SocialStream Custom App Icon
+        run: |
+          pip install pillow --quiet
+          python3 - << 'EOF'
+          import os, glob
+          from PIL import Image, ImageDraw
+
+          size = 512
+          img = Image.new("RGBA", (size, size), (11, 11, 15, 255))
+          draw = ImageDraw.Draw(img)
+
+          # Dark card base
+          draw.rounded_rectangle(
+              [24, 24, size - 24, size - 24],
+              radius=110,
+              fill=(18, 18, 24, 255),
+              outline=(42, 42, 54, 255),
+              width=4,
+          )
+
+          # 5-Platform Native Accent Ring (YouTube Red, TikTok Pink/Cyan, Insta Magenta, FB/X Blue)
+          arc_box = [86, 86, size - 86, size - 86]
+          segments = [
+              (-90, -18, (255, 0, 0, 255)),
+              (-18, 54, (254, 44, 85, 255)),
+              (54, 126, (225, 48, 108, 255)),
+              (126, 198, (24, 119, 242, 255)),
+              (198, 270, (37, 244, 238, 255)),
+          ]
+          for start_deg, end_deg, color in segments:
+              draw.arc(arc_box, start=start_deg + 4, end=end_deg - 4, fill=color, width=22)
+
+          # Crisp white Play / Stream symbol
+          cx, cy = size // 2 + 10, size // 2
+          triangle = [
+              (cx - 64, cy - 76),
+              (cx - 64, cy + 76),
+              (cx + 76, cy),
+          ]
+          draw.polygon(triangle, fill=(255, 255, 255, 255))
+
+          res_dir = "android/app/src/main/res"
+          for xml_file in glob.glob(os.path.join(res_dir, "mipmap-anydpi*", "*.xml")):
+              os.remove(xml_file)
+
+          densities = {
+              "mipmap-mdpi": 48,
+              "mipmap-hdpi": 72,
+              "mipmap-xhdpi": 96,
+              "mipmap-xxhdpi": 144,
+              "mipmap-xxxhdpi": 192,
+          }
+          for folder, px in densities.items():
+              out_dir = os.path.join(res_dir, folder)
+              os.makedirs(out_dir, exist_ok=True)
+              resized = img.resize((px, px), Image.Resampling.LANCZOS)
+              resized.save(os.path.join(out_dir, "ic_launcher.png"), "PNG")
+              resized.save(os.path.join(out_dir, "ic_launcher_round.png"), "PNG")
+
+          print("SocialStream custom launcher icons generated successfully.")
+          EOF
+
       - name: Configure Android Gradle and disable crashing Release Lint
         run: |
           python3 - << 'EOF'
@@ -53,7 +115,6 @@ jobs:
                       )
                   with open(path, "w") as f:
                       f.write(txt)
-                  print("Patched:", path)
 
           gp = "android/gradle.properties"
           if os.path.exists(gp):
@@ -67,9 +128,10 @@ jobs:
                   f.write(gtxt)
           EOF
 
-      - name: Ensure INTERNET permission in AndroidManifest
+      - name: Configure AndroidManifest permissions and app label
         run: |
           MANIFEST="android/app/src/main/AndroidManifest.xml"
+          sed -i 's/android:label="socialstream"/android:label="SocialStream"/' "$MANIFEST"
           if ! grep -q "android.permission.INTERNET" "$MANIFEST"; then
             sed -i 's/<application/<uses-permission android:name="android.permission.INTERNET"\/>\n    <application/' "$MANIFEST"
           fi
