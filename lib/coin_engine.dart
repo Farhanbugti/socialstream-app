@@ -27,28 +27,15 @@ class ClaimResult {
   final bool transferred;
   final int gained;
   final String fromHandle;
+  final bool autoDeposited;
 
   const ClaimResult({
     this.creator,
     this.transferred = false,
     this.gained = 0,
     this.fromHandle = '',
+    this.autoDeposited = false,
   });
-
-  dynamic operator [](String key) {
-    switch (key) {
-      case 'creator':
-        return creator;
-      case 'transferred':
-        return transferred;
-      case 'gained':
-        return gained;
-      case 'fromHandle':
-        return fromHandle;
-      default:
-        return null;
-    }
-  }
 }
 
 class CoinEngine extends ChangeNotifier {
@@ -88,16 +75,23 @@ class CoinEngine extends ChangeNotifier {
   bool isShortVideo = false;
   bool likedCurrent = false;
   bool subscribedCurrent = false;
+  bool hasPageInteraction = false;
+  bool isWatchingEligibleContent = false;
   bool isCloudSynced = false;
   bool isLoadingPool = false;
   bool autoCircle = true;
   String syncStatus = 'Connecting...';
   String lastError = '';
   String deviceUid = 'local';
+  String activePlatform = 'YouTube';
+  String _currentContentUrl = '';
+  bool _isClaiming = false;
 
   PoolCreator? activeCreator;
   int liveCreatorsCount = 0;
   final Set<String> _viewedCreatorUids = {};
+
+  void Function(ClaimResult result)? onAutoClaimed;
 
   final Map<String, String> syncedHandles = {
     'YouTube': '',
@@ -153,27 +147,73 @@ class CoinEngine extends ChangeNotifier {
   bool get canSubscribeOrFollow => watchSeconds >= subUnlockSeconds;
   bool get isUserLiveInPool => autoCircle && coins >= minPoolCoins;
 
+  void registerWebInteraction() {
+    if (!hasPageInteraction) {
+      hasPageInteraction = true;
+      notifyListeners();
+    }
+  }
+
   void toggleAutoCircle() async {
     autoCircle = !autoCircle;
     notifyListeners();
     await _persist();
   }
 
-  void updateVideoFormat(String platform, String url) {
+  bool _checkEligibleUrl(String platform, String url) {
+    if (activeCreator != null) return true;
+    final lower = url.toLowerCase();
+    if (lower.contains('/watch') ||
+        lower.contains('/shorts') ||
+        lower.contains('/reel') ||
+        lower.contains('/video') ||
+        lower.contains('/status/') ||
+        lower.contains('/p/') ||
+        lower.contains('/tv/') ||
+        lower.contains('vm.tiktok.com') ||
+        lower.contains('vt.tiktok.com')) {
+      return true;
+    }
+    final uri = Uri.tryParse(url);
+    if (uri != null && uri.pathSegments.isNotEmpty) {
+      final first = uri.pathSegments.first;
+      if (first.startsWith('@') && first.length > 2) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  Future<void> onWebUrlUpdated(String platform, String url) async {
+    activePlatform = platform;
     final lower = url.toLowerCase();
     final detectedShort = platform == 'TikTok' ||
         lower.contains('/shorts') ||
         lower.contains('/reel');
+
+    if (_currentContentUrl.isNotEmpty &&
+        _currentContentUrl != url &&
+        sessionReward > 0 &&
+        !_isClaiming) {
+      final res = await claimCurrentSession(platform, isAuto: true);
+      if (res.gained > 0 && onAutoClaimed != null) {
+        onAutoClaimed!(res);
+      }
+    }
+
+    _currentContentUrl = url;
+    isWatchingEligibleContent = _checkEligibleUrl(platform, url);
     if (isShortVideo != detectedShort) {
       isShortVideo = detectedShort;
       if (watchSeconds > targetSeconds) {
         watchSeconds = targetSeconds;
       }
-      notifyListeners();
     }
+    notifyListeners();
   }
 
   Future<void> init({String initialPlatform = 'YouTube'}) async {
+    activePlatform = initialPlatform;
     final prefs = await SharedPreferences.getInstance();
     coins = prefs.getInt('ss_coins') ?? 0;
     trustScore = prefs.getInt('ss_trust') ?? 100;
@@ -355,6 +395,7 @@ class CoinEngine extends ChangeNotifier {
   }
 
   Future<PoolCreator?> loadPoolForPlatform(String platform) async {
+    activePlatform = platform;
     isLoadingPool = true;
     notifyListeners();
     try {
@@ -402,7 +443,7 @@ class CoinEngine extends ChangeNotifier {
         final unseen = activeList.where((c) => !_viewedCreatorUids.contains(c.uid)).toList();
         final pool = unseen.isNotEmpty ? unseen : activeList;
         activeCreator = pool[Random().nextInt(pool.length)];
-        updateVideoFormat(platform, activeCreator!.targetUrl);
+        isWatchingEligibleContent = true;
       }
     } catch (_) {
       activeCreator = null;
@@ -455,26 +496,43 @@ class CoinEngine extends ChangeNotifier {
   void startTimer() {
     _timer?.cancel();
     _timer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (_isClaiming || !isWatchingEligibleContent) return;
       if (watchSeconds < targetSeconds) {
         watchSeconds++;
         notifyListeners();
+        if (watchSeconds >= targetSeconds) {
+          _handleAutoTargetReached();
+        }
       }
     });
+  }
+
+  Future<void> _handleAutoTargetReached() async {
+    if (_isClaiming) return;
+    final res = await claimCurrentSession(activePlatform, isAuto: true);
+    if (res.gained > 0 && onAutoClaimed != null) {
+      onAutoClaimed!(res);
+    }
   }
 
   void resetSessionForNewVideo() {
     watchSeconds = 0;
     likedCurrent = false;
     subscribedCurrent = false;
+    hasPageInteraction = false;
     notifyListeners();
   }
 
-  Future<ClaimResult> claimCurrentSession(String currentPlatform) async {
+  Future<ClaimResult> claimCurrentSession(String currentPlatform, {bool isAuto = false}) async {
+    if (_isClaiming) {
+      return ClaimResult(creator: activeCreator);
+    }
     final earned = sessionReward;
     if (earned <= 0) {
       return ClaimResult(creator: activeCreator);
     }
 
+    _isClaiming = true;
     final supportedCreator = activeCreator;
     coins += earned;
     resetSessionForNewVideo();
@@ -502,17 +560,22 @@ class CoinEngine extends ChangeNotifier {
     }
 
     final nextCreator = await loadPoolForPlatform(currentPlatform);
+    _isClaiming = false;
     return ClaimResult(
       creator: nextCreator,
       transferred: transferredFromCreator,
       gained: earned,
       fromHandle: supportedCreator?.handle ?? '',
+      autoDeposited: isAuto,
     );
   }
 
   Future<String?> toggleLike() async {
     if (!canLikeOrComment) return 'Watch ${likeUnlockSeconds}s to unlock Like & Comment';
     if (!likedCurrent) {
+      if (!hasPageInteraction) {
+        return 'Tap Like on the video above first!';
+      }
       likedCurrent = true;
       notifyListeners();
       return null;
@@ -528,6 +591,9 @@ class CoinEngine extends ChangeNotifier {
   Future<String?> toggleSubscribe() async {
     if (!canSubscribeOrFollow) return 'Watch ${subUnlockSeconds}s to unlock Sub & Follow';
     if (!subscribedCurrent) {
+      if (!hasPageInteraction) {
+        return 'Tap Subscribe/Follow on the channel above first!';
+      }
       subscribedCurrent = true;
       notifyListeners();
       return null;
@@ -552,9 +618,13 @@ class CoinEngine extends ChangeNotifier {
     await _persist();
 
     if (isNew) {
-      return isUserLiveInPool
-          ? '$platform synced ($clean) — LIVE in Circle!'
-          : '$platform synced ($clean) — Earn 30 Coins to go LIVE!';
+      if (isUserLiveInPool) {
+        return '$platform synced ($clean) — LIVE in Circle!';
+      }
+      if (coins >= minPoolCoins && !autoCircle) {
+        return '$platform synced ($clean) — Tap Circle: OFF in Sync to go LIVE!';
+      }
+      return '$platform synced ($clean) — Earn 30 Coins to go LIVE!';
     }
     return null;
   }
