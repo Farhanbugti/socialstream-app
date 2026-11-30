@@ -59,10 +59,13 @@ class StreamHomeScreen extends StatefulWidget {
 
 class _StreamHomeScreenState extends State<StreamHomeScreen> {
   final CoinEngine _engine = CoinEngine();
+  final TextEditingController _voucherController = TextEditingController();
   late final WebViewController _webController;
   int _selectedIndex = 0;
   bool _showSyncDrawer = false;
   bool _isLoadingPage = true;
+  bool _manualBrowseMode = false;
+  String _currentWebUrl = 'https://m.youtube.com';
 
   static const List<PlatformConfig> _platforms = [
     PlatformConfig(
@@ -102,22 +105,39 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
   @override
   void initState() {
     super.initState();
-    _engine.init();
     _webController = WebViewController()
       ..setJavaScriptMode(JavaScriptMode.unrestricted)
       ..setBackgroundColor(const Color(0xFF0B0B0F))
       ..setNavigationDelegate(
         NavigationDelegate(
-          onPageStarted: (_) {
+          onPageStarted: (url) {
+            _currentWebUrl = url;
+            _engine.updateVideoFormat(_active.name, url);
             if (mounted) setState(() => _isLoadingPage = true);
           },
           onPageFinished: (url) {
+            _currentWebUrl = url;
+            _engine.updateVideoFormat(_active.name, url);
             if (mounted) setState(() => _isLoadingPage = false);
             _autoDetectProfileFromUrl(url);
           },
         ),
-      )
-      ..loadRequest(Uri.parse(_active.url));
+      );
+    _bootPlatform(_active.name);
+  }
+
+  Future<void> _bootPlatform(String platformName) async {
+    await _engine.init(initialPlatform: platformName);
+    final camp = _engine.activeCampaign;
+    if (camp != null) {
+      _currentWebUrl = camp.targetUrl;
+      _engine.updateVideoFormat(platformName, camp.targetUrl);
+      _webController.loadRequest(Uri.parse(camp.targetUrl));
+    } else {
+      _currentWebUrl = _active.url;
+      _engine.updateVideoFormat(platformName, _active.url);
+      _webController.loadRequest(Uri.parse(_active.url));
+    }
   }
 
   void _autoDetectProfileFromUrl(String url) {
@@ -159,14 +179,20 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
     }
   }
 
-  void _switchPlatform(int index) {
+  Future<void> _switchPlatform(int index) async {
     if (_selectedIndex == index) return;
     setState(() {
       _selectedIndex = index;
       _showSyncDrawer = false;
+      _manualBrowseMode = false;
     });
     _engine.resetSessionForNewVideo();
-    _webController.loadRequest(Uri.parse(_platforms[index].url));
+    final pName = _platforms[index].name;
+    final camp = await _engine.loadPoolForPlatform(pName);
+    final target = camp?.targetUrl ?? _platforms[index].url;
+    _currentWebUrl = target;
+    _engine.updateVideoFormat(pName, target);
+    _webController.loadRequest(Uri.parse(target));
   }
 
   void _showSnack(String msg, {bool isWarning = false}) {
@@ -182,8 +208,191 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
     );
   }
 
+  void _openCoinStoreSheet() {
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: const Color(0xFF14141C),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
+      ),
+      builder: (ctx) {
+        bool redeeming = false;
+        return StatefulBuilder(
+          builder: (ctx, setModalState) {
+            final packs = [
+              {'coins': '1,000 Coins', 'boosts': '4 Boosts (20 Views)', 'tag': 'Starter'},
+              {'coins': '3,000 Coins', 'boosts': '12 Boosts (60 Views)', 'tag': 'Creator'},
+              {'coins': '10,000 Coins', 'boosts': '40 Boosts (200 Views)', 'tag': 'Viral'},
+            ];
+            return Padding(
+              padding: EdgeInsets.only(
+                left: 16,
+                right: 16,
+                top: 16,
+                bottom: MediaQuery.of(ctx).viewInsets.bottom + 20,
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      const Text(
+                        'Universal Coin Store',
+                        style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
+                      ),
+                      GestureDetector(
+                        onTap: () {
+                          Clipboard.setData(ClipboardData(text: _engine.deviceUid));
+                          _showSnack('Device ID copied: ${_engine.deviceUid}');
+                        },
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                          decoration: BoxDecoration(
+                            color: Colors.white10,
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: Text(
+                            'Copy ID: ${_engine.deviceUid.length > 10 ? _engine.deviceUid.substring(0, 10) : _engine.deviceUid}',
+                            style: const TextStyle(fontSize: 11, color: Color(0xFF00E676)),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  const Text(
+                    'All coins share the exact same value & circular pool (250 Coins = 1 Boost / 5 Views).',
+                    style: TextStyle(fontSize: 11.5, color: Colors.white60),
+                  ),
+                  const SizedBox(height: 12),
+                  ...packs.map((pk) {
+                    return Container(
+                      margin: const EdgeInsets.only(bottom: 8),
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF1B1B24),
+                        borderRadius: BorderRadius.circular(14),
+                        border: Border.all(color: Colors.white12),
+                      ),
+                      child: Row(
+                        children: [
+                          Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                pk['coins']!,
+                                style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w800),
+                              ),
+                              Text(
+                                pk['boosts']!,
+                                style: const TextStyle(fontSize: 11, color: Colors.white60),
+                              ),
+                            ],
+                          ),
+                          const Spacer(),
+                          GestureDetector(
+                            onTap: () {
+                              final orderText =
+                                  'SocialStream Top-Up: ${pk['coins']} | Device ID: ${_engine.deviceUid}';
+                              Clipboard.setData(ClipboardData(text: orderText));
+                              Navigator.pop(ctx);
+                              _showSnack('Order details copied! Send to Admin for JazzCash/EasyPaisa/USDT.');
+                            },
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+                              decoration: BoxDecoration(
+                                color: _active.accent,
+                                borderRadius: BorderRadius.circular(16),
+                              ),
+                              child: Text(
+                                'Buy (${pk['tag']})',
+                                style: const TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w700,
+                                  color: Colors.white,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    );
+                  }),
+                  const Divider(height: 18, color: Colors.white12),
+                  const Text(
+                    'Redeem Top-Up Voucher Code',
+                    style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700),
+                  ),
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: _voucherController,
+                          textCapitalization: TextCapitalization.characters,
+                          style: const TextStyle(fontSize: 13, color: Colors.white),
+                          decoration: InputDecoration(
+                            hintText: 'Enter voucher code',
+                            hintStyle: const TextStyle(color: Colors.white38, fontSize: 12.5),
+                            filled: true,
+                            fillColor: const Color(0xFF1B1B24),
+                            contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                            border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(12),
+                              borderSide: BorderSide.none,
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      GestureDetector(
+                        onTap: redeeming
+                            ? null
+                            : () async {
+                                setModalState(() => redeeming = true);
+                                final res = await _engine.redeemVoucherCode(_voucherController.text);
+                                setModalState(() => redeeming = false);
+                                if (res.startsWith('+')) {
+                                  _voucherController.clear();
+                                  if (ctx.mounted) Navigator.pop(ctx);
+                                  _showSnack(res);
+                                } else {
+                                  _showSnack(res, isWarning: true);
+                                }
+                              },
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF00C853),
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: Text(
+                            redeeming ? '...' : 'Redeem',
+                            style: const TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w800,
+                              color: Colors.white,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            );
+          },
+        );
+      },
+    );
+  }
+
   @override
   void dispose() {
+    _voucherController.dispose();
     _engine.dispose();
     super.dispose();
   }
@@ -194,6 +403,9 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
       animation: _engine,
       builder: (context, _) {
         final isNegative = _engine.coins < 0;
+        final showEmptyPoolGate =
+            !_engine.isLoadingPool && _engine.activeCampaign == null && !_manualBrowseMode;
+
         return Scaffold(
           body: SafeArea(
             child: Stack(
@@ -201,14 +413,19 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
                 Column(
                   children: [
                     _buildTopPlatformBar(),
-                    if (_isLoadingPage)
+                    if (_isLoadingPage || _engine.isLoadingPool)
                       LinearProgressIndicator(
                         minHeight: 2,
                         color: _active.accent,
                         backgroundColor: Colors.transparent,
                       ),
                     Expanded(
-                      child: WebViewWidget(controller: _webController),
+                      child: Stack(
+                        children: [
+                          WebViewWidget(controller: _webController),
+                          if (showEmptyPoolGate) _buildEmptyPoolGate(),
+                        ],
+                      ),
                     ),
                   ],
                 ),
@@ -230,6 +447,70 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
           ),
         );
       },
+    );
+  }
+
+  Widget _buildEmptyPoolGate() {
+    final syncedHandle = _engine.syncedHandles[_active.name] ?? '';
+    return Container(
+      color: const Color(0xF50B0B0F),
+      padding: const EdgeInsets.symmetric(horizontal: 24),
+      child: Center(
+        child: Container(
+          padding: const EdgeInsets.all(20),
+          decoration: BoxDecoration(
+            color: const Color(0xFF14141C),
+            borderRadius: BorderRadius.circular(20),
+            border: Border.all(color: _active.accent.withOpacity(0.45)),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(_active.icon, size: 36, color: _active.accent),
+              const SizedBox(height: 10),
+              Text(
+                '${_active.name} Creator Pool Empty',
+                style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
+              ),
+              const SizedBox(height: 6),
+              const Text(
+                'Free videos are blocked here. Only creators who spend 250 Coins appear in this circular pool.',
+                textAlign: TextAlign.center,
+                style: TextStyle(fontSize: 12.5, color: Colors.white60, height: 1.4),
+              ),
+              const SizedBox(height: 16),
+              GestureDetector(
+                onTap: () {
+                  setState(() => _manualBrowseMode = true);
+                  _webController.loadRequest(Uri.parse(_active.url));
+                  _showSnack(
+                    syncedHandle.isEmpty
+                        ? 'Open your ${_active.name} profile to auto-sync!'
+                        : 'Open Sync drawer to Boost $syncedHandle!',
+                  );
+                },
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 11),
+                  decoration: BoxDecoration(
+                    color: _active.accent,
+                    borderRadius: BorderRadius.circular(24),
+                  ),
+                  child: Text(
+                    syncedHandle.isEmpty
+                        ? 'Open ${_active.name} to Sync My Profile'
+                        : 'Browse ${_active.name} / Boost $syncedHandle',
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w700,
+                      color: Colors.white,
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 
@@ -332,7 +613,7 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
                 const Text(
-                  'Zero-Link Auto-Sync',
+                  'Zero-Link Auto-Sync & Boost',
                   style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
                 ),
                 GestureDetector(
@@ -358,16 +639,9 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
             ),
             const SizedBox(height: 8),
             Text(
-              'Trust Score: ${_engine.trustScore}%  •  ID: ${_engine.deviceUid.length > 10 ? _engine.deviceUid.substring(0, 10) : _engine.deviceUid}',
-              style: const TextStyle(fontSize: 11.5, color: Colors.white60),
+              'Trust: ${_engine.trustScore}%  •  Pool: ${_engine.activeCampaignCount} live  •  ID: ${_engine.deviceUid.length > 10 ? _engine.deviceUid.substring(0, 10) : _engine.deviceUid}',
+              style: const TextStyle(fontSize: 11, color: Colors.white60),
             ),
-            if (_engine.lastError.isNotEmpty) ...[
-              const SizedBox(height: 4),
-              Text(
-                'Status: ${_engine.lastError}',
-                style: const TextStyle(fontSize: 10.5, color: Colors.orangeAccent),
-              ),
-            ],
             const Divider(height: 16, color: Colors.white12),
             ..._platforms.map((p) {
               final handle = _engine.syncedHandles[p.name] ?? '';
@@ -379,13 +653,46 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
                     const SizedBox(width: 8),
                     Text(p.name, style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600)),
                     const Spacer(),
-                    Text(
-                      handle.isEmpty ? 'Browse profile to sync' : handle,
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: handle.isEmpty ? Colors.white38 : const Color(0xFF00E676),
+                    if (handle.isEmpty)
+                      const Text(
+                        'Browse profile to sync',
+                        style: TextStyle(fontSize: 11.5, color: Colors.white38),
+                      )
+                    else ...[
+                      Text(
+                        handle,
+                        style: const TextStyle(fontSize: 12, color: Color(0xFF00E676)),
                       ),
-                    ),
+                      const SizedBox(width: 8),
+                      GestureDetector(
+                        onTap: () async {
+                          final msg = await _engine.createZeroLinkBoost(p.name, _currentWebUrl);
+                          setState(() {
+                            _showSyncDrawer = false;
+                            _manualBrowseMode = false;
+                          });
+                          if (_engine.activeCampaign != null) {
+                            _webController.loadRequest(Uri.parse(_engine.activeCampaign!.targetUrl));
+                          }
+                          _showSnack(msg, isWarning: msg.startsWith('Need'));
+                        },
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+                          decoration: BoxDecoration(
+                            color: p.accent,
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: const Text(
+                            'Boost 250',
+                            style: TextStyle(
+                              fontSize: 10.5,
+                              fontWeight: FontWeight.w800,
+                              color: Colors.white,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
                   ],
                 ),
               );
@@ -397,6 +704,7 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
   }
 
   Widget _buildFloatingEarningPill(bool isNegative) {
+    final modeTag = _engine.isShortVideo ? 'Short' : 'Long';
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
       decoration: BoxDecoration(
@@ -412,27 +720,36 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
       ),
       child: Row(
         children: [
-          Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text(
-                '${_engine.coins} Coins',
-                style: TextStyle(
-                  fontSize: 13.5,
-                  fontWeight: FontWeight.w800,
-                  color: isNegative ? const Color(0xFFFF5252) : Colors.white,
+          GestureDetector(
+            onTap: _openCoinStoreSheet,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Row(
+                  children: [
+                    Text(
+                      '${_engine.coins} Coins',
+                      style: TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w800,
+                        color: isNegative ? const Color(0xFFFF5252) : Colors.white,
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    const Icon(Icons.add_circle, size: 13, color: Color(0xFF00E676)),
+                  ],
                 ),
-              ),
-              Text(
-                '${_engine.watchSeconds}s • ${_engine.multiplier}x',
-                style: TextStyle(
-                  fontSize: 11,
-                  fontWeight: FontWeight.w600,
-                  color: _active.accent,
+                Text(
+                  '$modeTag ${_engine.watchSeconds}/${_engine.targetSeconds}s • ${_engine.multiplier}x',
+                  style: TextStyle(
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w600,
+                    color: _active.accent,
+                  ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
           const Spacer(),
           _actionChip(
@@ -461,7 +778,10 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
             onTap: _engine.sessionReward > 0
                 ? () async {
                     final gained = _engine.sessionReward;
-                    await _engine.claimCurrentSession();
+                    final nextCamp = await _engine.claimCurrentSession(_active.name);
+                    if (nextCamp != null) {
+                      _webController.loadRequest(Uri.parse(nextCamp.targetUrl));
+                    }
                     _showSnack('+$gained Coins synced to Firebase!');
                   }
                 : null,
