@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:firebase_core/firebase_core.dart';
@@ -14,6 +15,8 @@ class CoinEngine extends ChangeNotifier {
     storageBucket: 'socialstream-live.firebasestorage.app',
   );
 
+  static const Set<String> _invalidHandles = {'@web', '@unified'};
+
   int coins = 0;
   int watchSeconds = 0;
   int trustScore = 100;
@@ -21,6 +24,7 @@ class CoinEngine extends ChangeNotifier {
   bool subscribedCurrent = false;
   bool isCloudSynced = false;
   String syncStatus = 'Connecting...';
+  String lastError = '';
   String deviceUid = 'local';
 
   final Map<String, String> syncedHandles = {
@@ -66,9 +70,11 @@ class CoinEngine extends ChangeNotifier {
     final prefs = await SharedPreferences.getInstance();
     coins = prefs.getInt('ss_coins') ?? 0;
     trustScore = prefs.getInt('ss_trust') ?? 100;
+    deviceUid = prefs.getString('ss_device_uid') ?? 'local';
+
     for (final key in syncedHandles.keys) {
       final saved = prefs.getString('ss_handle_$key') ?? '';
-      if (saved.toLowerCase() == '@web') {
+      if (_invalidHandles.contains(saved.toLowerCase())) {
         syncedHandles[key] = '';
         await prefs.remove('ss_handle_$key');
       } else {
@@ -87,73 +93,95 @@ class CoinEngine extends ChangeNotifier {
     }
   }
 
-  Future<void> retryCloudSync() async {
-    syncStatus = 'Connecting...';
-    notifyListeners();
+  Future<String> _resolveDeviceId(SharedPreferences prefs) async {
     try {
-      await _ensureFirebaseReady();
-      final prefs = await SharedPreferences.getInstance();
-
       User? user = FirebaseAuth.instance.currentUser;
       if (user == null) {
         final cred = await FirebaseAuth.instance
             .signInAnonymously()
-            .timeout(const Duration(seconds: 20));
+            .timeout(const Duration(seconds: 10));
         user = cred.user;
       }
+      if (user != null && user.uid.isNotEmpty) {
+        await prefs.setString('ss_device_uid', user.uid);
+        return user.uid;
+      }
+    } catch (_) {
+      // Fallback to persistent device ID if Play Services blocks Auth
+    }
 
-      if (user != null) {
-        deviceUid = user.uid;
-        notifyListeners();
+    String? savedId = prefs.getString('ss_device_uid');
+    if (savedId == null || savedId.isEmpty || savedId == 'local') {
+      final rand = Random.secure().nextInt(899999) + 100000;
+      savedId = 'dev_${DateTime.now().millisecondsSinceEpoch}_$rand';
+      await prefs.setString('ss_device_uid', savedId);
+    }
+    return savedId;
+  }
 
-        final docRef = FirebaseFirestore.instance.collection('users').doc(deviceUid);
-        final snap = await docRef.get().timeout(const Duration(seconds: 20));
+  Future<void> retryCloudSync() async {
+    syncStatus = 'Connecting...';
+    lastError = '';
+    notifyListeners();
 
-        if (snap.exists && snap.data() != null) {
-          final data = snap.data()!;
-          final cloudCoins = (data['coins'] as num?)?.toInt() ?? coins;
-          final cloudTrust = (data['trustScore'] as num?)?.toInt() ?? trustScore;
-          coins = cloudCoins;
-          trustScore = cloudTrust;
+    try {
+      await _ensureFirebaseReady();
+      final prefs = await SharedPreferences.getInstance();
+      deviceUid = await _resolveDeviceId(prefs);
+      notifyListeners();
 
-          if (data['syncedHandles'] is Map) {
-            final map = Map<String, dynamic>.from(data['syncedHandles']);
-            for (final k in syncedHandles.keys) {
-              final val = (map[k] ?? '').toString();
-              if (val.isNotEmpty && val.toLowerCase() != '@web') {
-                syncedHandles[k] = val;
-                await prefs.setString('ss_handle_$k', val);
-              }
+      final docRef = FirebaseFirestore.instance.collection('users').doc(deviceUid);
+      final snap = await docRef.get().timeout(const Duration(seconds: 20));
+
+      if (snap.exists && snap.data() != null) {
+        final data = snap.data()!;
+        final cloudCoins = (data['coins'] as num?)?.toInt() ?? coins;
+        final cloudTrust = (data['trustScore'] as num?)?.toInt() ?? trustScore;
+        coins = cloudCoins;
+        trustScore = cloudTrust;
+
+        if (data['syncedHandles'] is Map) {
+          final map = Map<String, dynamic>.from(data['syncedHandles']);
+          for (final k in syncedHandles.keys) {
+            final val = (map[k] ?? '').toString();
+            if (val.isNotEmpty && !_invalidHandles.contains(val.toLowerCase())) {
+              syncedHandles[k] = val;
+              await prefs.setString('ss_handle_$k', val);
             }
           }
-          await prefs.setInt('ss_coins', coins);
-          await prefs.setInt('ss_trust', trustScore);
-        } else {
-          await docRef.set({
-            'coins': coins,
-            'trustScore': trustScore,
-            'syncedHandles': syncedHandles,
-            'createdAt': FieldValue.serverTimestamp(),
-            'updatedAt': FieldValue.serverTimestamp(),
-          }, SetOptions(merge: true)).timeout(const Duration(seconds: 20));
         }
-
-        isCloudSynced = true;
-        syncStatus = 'Firebase Locked';
-        notifyListeners();
+        await prefs.setInt('ss_coins', coins);
+        await prefs.setInt('ss_trust', trustScore);
+      } else {
+        await docRef.set({
+          'coins': coins,
+          'trustScore': trustScore,
+          'syncedHandles': syncedHandles,
+          'createdAt': FieldValue.serverTimestamp(),
+          'updatedAt': FieldValue.serverTimestamp(),
+        }, SetOptions(merge: true)).timeout(const Duration(seconds: 20));
       }
-    } catch (e) {
+
+      isCloudSynced = true;
+      syncStatus = 'Firebase Locked';
+      lastError = '';
+      notifyListeners();
+    } on FirebaseException catch (e) {
       isCloudSynced = false;
-      final err = e.toString().toLowerCase();
-      if (err.contains('permission-denied')) {
+      lastError = e.code;
+      if (e.code == 'permission-denied') {
         syncStatus = 'Rules Locked';
-      } else if (err.contains('operation-not-allowed')) {
-        syncStatus = 'Enable Anon Auth';
-      } else if (err.contains('timeout') || err.contains('network') || err.contains('unavailable')) {
+      } else if (e.code == 'unavailable' || e.code == 'deadline-exceeded') {
         syncStatus = 'Slow Net (Tap)';
       } else {
-        syncStatus = 'Retry Sync';
+        syncStatus = 'Err: ${e.code}';
       }
+      notifyListeners();
+    } catch (e) {
+      isCloudSynced = false;
+      final raw = e.toString().replaceAll('Exception:', '').trim();
+      lastError = raw.length > 34 ? raw.substring(0, 34) : raw;
+      syncStatus = 'Retry Sync';
       notifyListeners();
     }
   }
@@ -215,7 +243,9 @@ class CoinEngine extends ChangeNotifier {
 
   Future<void> updateSyncedHandle(String platform, String handle) async {
     final clean = handle.trim();
-    if (clean.isEmpty || clean.toLowerCase() == '@web' || syncedHandles[platform] == clean) {
+    if (clean.isEmpty ||
+        _invalidHandles.contains(clean.toLowerCase()) ||
+        syncedHandles[platform] == clean) {
       return;
     }
     syncedHandles[platform] = clean;
@@ -243,6 +273,7 @@ class CoinEngine extends ChangeNotifier {
         }, SetOptions(merge: true));
         isCloudSynced = true;
         syncStatus = 'Firebase Locked';
+        lastError = '';
       } catch (_) {
         isCloudSynced = false;
         syncStatus = 'Retry Sync';
