@@ -1,7 +1,7 @@
 name: socialstream
-description: SocialStream 5-in-1 Native Multi-Platform Creator Growth App
+description: 5-in-1 Native Creator Growth & Watch-Time Engine
 publish_to: 'none'
-version: 1.0.0+1
+version: 1.1.0+2
 
 environment:
   sdk: '>=3.2.0 <4.0.0'
@@ -11,6 +11,9 @@ dependencies:
     sdk: flutter
   webview_flutter: ^4.10.0
   shared_preferences: ^2.3.3
+  firebase_core: ^3.8.0
+  firebase_auth: ^5.3.3
+  cloud_firestore: ^5.5.0
 
 dev_dependencies:
   flutter_test:
