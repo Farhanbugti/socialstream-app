@@ -314,7 +314,7 @@ class CoinEngine extends ChangeNotifier {
       return 'Open your $platform profile first to auto-sync!';
     }
     if (coins < boostCost) {
-      return 'Need $boostCost Coins to Boost (You have $coins)';
+      return 'Need $boostCost Coins to Boost (You have$coins)';
     }
 
     try {
