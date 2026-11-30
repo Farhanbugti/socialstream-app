@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "1087913514045",
+    "project_id": "socialstream-live",
+    "storage_bucket": "socialstream-live.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:1087913514045:android:7bfa79fefb313ada5f8654",
+        "android_client_info": {
+          "package_name": "com.farhanbugti.socialstream"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBn1-VRjo43nqL3918pbNiTvW1XIf9KNY8"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
