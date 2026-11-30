@@ -64,8 +64,6 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
   int _selectedIndex = 0;
   bool _showSyncDrawer = false;
   bool _isLoadingPage = true;
-  bool _manualBrowseMode = false;
-  String _currentWebUrl = 'https://m.youtube.com';
 
   static const List<PlatformConfig> _platforms = [
     PlatformConfig(
@@ -111,12 +109,10 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
       ..setNavigationDelegate(
         NavigationDelegate(
           onPageStarted: (url) {
-            _currentWebUrl = url;
             _engine.updateVideoFormat(_active.name, url);
             if (mounted) setState(() => _isLoadingPage = true);
           },
           onPageFinished: (url) {
-            _currentWebUrl = url;
             _engine.updateVideoFormat(_active.name, url);
             if (mounted) setState(() => _isLoadingPage = false);
             _autoDetectProfileFromUrl(url);
@@ -128,26 +124,21 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
 
   Future<void> _bootPlatform(String platformName) async {
     await _engine.init(initialPlatform: platformName);
-    final camp = _engine.activeCampaign;
-    if (camp != null) {
-      _currentWebUrl = camp.targetUrl;
-      _engine.updateVideoFormat(platformName, camp.targetUrl);
-      _webController.loadRequest(Uri.parse(camp.targetUrl));
-    } else {
-      _currentWebUrl = _active.url;
-      _engine.updateVideoFormat(platformName, _active.url);
-      _webController.loadRequest(Uri.parse(_active.url));
-    }
+    final creator = _engine.activeCreator;
+    final target = creator?.targetUrl ?? _active.url;
+    _engine.updateVideoFormat(platformName, target);
+    _webController.loadRequest(Uri.parse(target));
   }
 
-  void _autoDetectProfileFromUrl(String url) {
+  Future<void> _autoDetectProfileFromUrl(String url) async {
     final uri = Uri.tryParse(url);
     if (uri == null || uri.pathSegments.isEmpty) return;
     final seg = uri.pathSegments.first;
 
     if (_active.name == 'YouTube' || _active.name == 'TikTok') {
       if (seg.startsWith('@') && seg.length > 2) {
-        _engine.updateSyncedHandle(_active.name, seg);
+        final msg = await _engine.updateSyncedHandle(_active.name, seg, url);
+        if (msg != null) _showSnack(msg);
       }
       return;
     }
@@ -209,7 +200,8 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
     };
     if (!ignored.contains(seg.toLowerCase()) && !seg.contains('.') && seg.length > 2) {
       final formatted = seg.startsWith('@') ? seg : '@$seg';
-      _engine.updateSyncedHandle(_active.name, formatted);
+      final msg = await _engine.updateSyncedHandle(_active.name, formatted, url);
+      if (msg != null) _showSnack(msg);
     }
   }
 
@@ -218,13 +210,11 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
     setState(() {
       _selectedIndex = index;
       _showSyncDrawer = false;
-      _manualBrowseMode = false;
     });
     _engine.resetSessionForNewVideo();
     final pName = _platforms[index].name;
-    final camp = await _engine.loadPoolForPlatform(pName);
-    final target = camp?.targetUrl ?? _platforms[index].url;
-    _currentWebUrl = target;
+    final creator = await _engine.loadPoolForPlatform(pName);
+    final target = creator?.targetUrl ?? _platforms[index].url;
     _engine.updateVideoFormat(pName, target);
     _webController.loadRequest(Uri.parse(target));
   }
@@ -237,7 +227,7 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
         content: Text(msg, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600)),
         backgroundColor: isWarning ? const Color(0xFFD32F2F) : const Color(0xFF1E1E26),
         behavior: SnackBarBehavior.floating,
-        duration: const Duration(seconds: 2),
+        duration: const Duration(seconds: 3),
       ),
     );
   }
@@ -255,9 +245,9 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
         return StatefulBuilder(
           builder: (ctx, setModalState) {
             final packs = [
-              {'coins': '1,000 Coins', 'boosts': '4 Boosts (20 Views)', 'tag': 'Starter'},
-              {'coins': '3,000 Coins', 'boosts': '12 Boosts (60 Views)', 'tag': 'Creator'},
-              {'coins': '10,000 Coins', 'boosts': '40 Boosts (200 Views)', 'tag': 'Viral'},
+              {'coins': '1,000 Coins', 'boosts': 'Up to 33 Real Engagements', 'tag': 'Starter'},
+              {'coins': '3,000 Coins', 'boosts': 'Up to 100 Real Engagements', 'tag': 'Creator'},
+              {'coins': '10,000 Coins', 'boosts': 'Up to 330 Real Engagements', 'tag': 'Viral'},
             ];
             return Padding(
               padding: EdgeInsets.only(
@@ -298,7 +288,7 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
                   ),
                   const SizedBox(height: 6),
                   const Text(
-                    'All coins share the exact same value & circular pool (250 Coins = 1 Boost / 5 Views).',
+                    'Coins circulate directly between users: earn by engaging, or top up to keep your synced accounts LIVE.',
                     style: TextStyle(fontSize: 11.5, color: Colors.white60),
                   ),
                   const SizedBox(height: 12),
@@ -437,8 +427,6 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
       animation: _engine,
       builder: (context, _) {
         final isNegative = _engine.coins < 0;
-        final showEmptyPoolGate =
-            !_engine.isLoadingPool && _engine.activeCampaign == null && !_manualBrowseMode;
 
         return Scaffold(
           body: SafeArea(
@@ -454,12 +442,7 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
                         backgroundColor: Colors.transparent,
                       ),
                     Expanded(
-                      child: Stack(
-                        children: [
-                          WebViewWidget(controller: _webController),
-                          if (showEmptyPoolGate) _buildEmptyPoolGate(),
-                        ],
-                      ),
+                      child: WebViewWidget(controller: _webController),
                     ),
                   ],
                 ),
@@ -481,71 +464,6 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
           ),
         );
       },
-    );
-  }
-
-  Widget _buildEmptyPoolGate() {
-    final syncedHandle = _engine.syncedHandles[_active.name] ?? '';
-    return Container(
-      color: const Color(0xF50B0B0F),
-      padding: const EdgeInsets.symmetric(horizontal: 24),
-      child: Center(
-        child: Container(
-          padding: const EdgeInsets.all(20),
-          decoration: BoxDecoration(
-            color: const Color(0xFF14141C),
-            borderRadius: BorderRadius.circular(20),
-            border: Border.all(color: _active.accent.withOpacity(0.45)),
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(_active.icon, size: 36, color: _active.accent),
-              const SizedBox(height: 10),
-              Text(
-                '${_active.name} Creator Pool Empty',
-                style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
-              ),
-              const SizedBox(height: 6),
-              const Text(
-                'Free videos are blocked here. Only creators who spend 250 Coins appear in this circular pool.',
-                textAlign: TextAlign.center,
-                style: TextStyle(fontSize: 12.5, color: Colors.white60, height: 1.4),
-              ),
-              const SizedBox(height: 16),
-              GestureDetector(
-                onTap: () {
-                  setState(() => _manualBrowseMode = true);
-                  _engine.setTimerPaused(false);
-                  _webController.loadRequest(Uri.parse(_active.url));
-                  _showSnack(
-                    syncedHandle.isEmpty
-                        ? 'Open your ${_active.name} profile to auto-sync!'
-                        : 'Open Sync drawer to Boost $syncedHandle!',
-                  );
-                },
-                child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 11),
-                  decoration: BoxDecoration(
-                    color: _active.accent,
-                    borderRadius: BorderRadius.circular(24),
-                  ),
-                  child: Text(
-                    syncedHandle.isEmpty
-                        ? 'Open ${_active.name} to Sync My Profile'
-                        : 'Browse ${_active.name} / Boost $syncedHandle',
-                    style: const TextStyle(
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w700,
-                      color: Colors.white,
-                    ),
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
     );
   }
 
@@ -630,6 +548,7 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
   }
 
   Widget _buildSyncDrawer() {
+    final userLive = _engine.isUserLiveInPool;
     return Material(
       color: const Color(0xFF14141C),
       elevation: 12,
@@ -648,33 +567,60 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
                 const Text(
-                  'Zero-Link Auto-Sync & Boost',
+                  'Live Mutual Circle',
                   style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
                 ),
-                GestureDetector(
-                  onTap: () => _engine.retryCloudSync(),
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                    decoration: BoxDecoration(
-                      color: (_engine.isCloudSynced ? const Color(0xFF00C853) : Colors.grey)
-                          .withOpacity(0.18),
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                    child: Text(
-                      _engine.syncStatus,
-                      style: TextStyle(
-                        fontSize: 11,
-                        fontWeight: FontWeight.w600,
-                        color: _engine.isCloudSynced ? const Color(0xFF00E676) : Colors.white70,
+                Row(
+                  children: [
+                    GestureDetector(
+                      onTap: () => _engine.toggleAutoCircle(),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                        decoration: BoxDecoration(
+                          color: (_engine.autoCircle ? const Color(0xFFFFB300) : Colors.white12)
+                              .withOpacity(0.22),
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(
+                            color: _engine.autoCircle ? const Color(0xFFFFB300) : Colors.white24,
+                          ),
+                        ),
+                        child: Text(
+                          _engine.autoCircle ? 'Circle: ON' : 'Circle: OFF',
+                          style: TextStyle(
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w700,
+                            color: _engine.autoCircle ? const Color(0xFFFFD54F) : Colors.white60,
+                          ),
+                        ),
                       ),
                     ),
-                  ),
+                    const SizedBox(width: 6),
+                    GestureDetector(
+                      onTap: () => _engine.retryCloudSync(),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                        decoration: BoxDecoration(
+                          color: (_engine.isCloudSynced ? const Color(0xFF00C853) : Colors.grey)
+                              .withOpacity(0.18),
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: Text(
+                          _engine.syncStatus,
+                          style: TextStyle(
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w600,
+                            color: _engine.isCloudSynced ? const Color(0xFF00E676) : Colors.white70,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ],
             ),
             const SizedBox(height: 8),
             Text(
-              'Trust: ${_engine.trustScore}%  •  Pool: ${_engine.activeCampaignCount} live  •  ID: ${_engine.deviceUid.length > 10 ? _engine.deviceUid.substring(0, 10) : _engine.deviceUid}',
+              'Trust: ${_engine.trustScore}%  •  Active Creators: ${_engine.liveCreatorsCount}  •  Status: ${userLive ? 'LIVE (Sharing Coins)' : 'Need 30 Coins'}',
               style: const TextStyle(fontSize: 11, color: Colors.white60),
             ),
             const Divider(height: 16, color: Colors.white12),
@@ -690,7 +636,7 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
                     const Spacer(),
                     if (handle.isEmpty)
                       const Text(
-                        'Browse profile to sync',
+                        'Open profile to sync',
                         style: TextStyle(fontSize: 11.5, color: Colors.white38),
                       )
                     else ...[
@@ -699,31 +645,18 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
                         style: const TextStyle(fontSize: 12, color: Color(0xFF00E676)),
                       ),
                       const SizedBox(width: 8),
-                      GestureDetector(
-                        onTap: () async {
-                          final msg = await _engine.createZeroLinkBoost(p.name, _currentWebUrl);
-                          setState(() {
-                            _showSyncDrawer = false;
-                            _manualBrowseMode = false;
-                          });
-                          if (_engine.activeCampaign != null) {
-                            _webController.loadRequest(Uri.parse(_engine.activeCampaign!.targetUrl));
-                          }
-                          _showSnack(msg, isWarning: msg.startsWith('Need'));
-                        },
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
-                          decoration: BoxDecoration(
-                            color: p.accent,
-                            borderRadius: BorderRadius.circular(12),
-                          ),
-                          child: const Text(
-                            'Boost 250',
-                            style: TextStyle(
-                              fontSize: 10.5,
-                              fontWeight: FontWeight.w800,
-                              color: Colors.white,
-                            ),
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                        decoration: BoxDecoration(
+                          color: userLive ? const Color(0x2600E676) : Colors.white10,
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: Text(
+                          userLive ? 'LIVE' : '30+ Coins',
+                          style: TextStyle(
+                            fontSize: 10,
+                            fontWeight: FontWeight.w800,
+                            color: userLive ? const Color(0xFF00E676) : Colors.white54,
                           ),
                         ),
                       ),
@@ -812,12 +745,19 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
           GestureDetector(
             onTap: _engine.sessionReward > 0
                 ? () async {
-                    final gained = _engine.sessionReward;
-                    final nextCamp = await _engine.claimCurrentSession(_active.name);
-                    if (nextCamp != null) {
-                      _webController.loadRequest(Uri.parse(nextCamp.targetUrl));
+                    final res = await _engine.claimCurrentSession(_active.name);
+                    final nextCreator = res['creator'] as PoolCreator?;
+                    final transferred = res['transferred'] as bool? ?? false;
+                    final gained = res['gained'] as int? ?? 0;
+                    final fromHandle = res['fromHandle'] as String? ?? '';
+                    if (nextCreator != null) {
+                      _webController.loadRequest(Uri.parse(nextCreator.targetUrl));
                     }
-                    _showSnack('+$gained Coins synced to Firebase!');
+                    _showSnack(
+                      transferred && fromHandle.isNotEmpty
+                          ? '+$gained Coins transferred from $fromHandle!'
+                          : '+$gained Coins earned! Circle LIVE at 30+ Coins.',
+                    );
                   }
                 : null,
             child: Container(
