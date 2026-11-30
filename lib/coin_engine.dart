@@ -1,46 +1,28 @@
+import 'dart:async';
+import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:cloud_firestore/cloud_firestore.dart';
 
-class CoinEngine {
-  int totalCoins = 1250;
-  int trustScore = 100;
-
+class CoinEngine extends ChangeNotifier {
+  int coins = 0;
   int watchSeconds = 0;
-  bool liked = false;
-  bool commented = false;
-  bool subscribed = false;
+  int trustScore = 100;
+  bool likedCurrent = false;
+  bool subscribedCurrent = false;
+  bool isCloudSynced = false;
+  String deviceUid = 'local';
 
-  Map<String, bool> syncedPlatforms = {
-    'youtube': true,
-    'tiktok': true,
-    'instagram': false,
-    'facebook': false,
-    'x': false,
+  final Map<String, String> syncedHandles = {
+    'YouTube': '',
+    'TikTok': '',
+    'Instagram': '',
+    'Facebook': '',
+    'X': '',
   };
 
-  Future<void> loadSavedData() async {
-    final prefs = await SharedPreferences.getInstance();
-    totalCoins = prefs.getInt('ss_coins') ?? 1250;
-    trustScore = prefs.getInt('ss_trust') ?? 100;
-    for (final key in syncedPlatforms.keys) {
-      syncedPlatforms[key] = prefs.getBool('ss_sync_$key') ?? syncedPlatforms[key]!;
-    }
-  }
+  Timer? _timer;
 
-  Future<void> _saveData() async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setInt('ss_coins', totalCoins);
-    await prefs.setInt('ss_trust', trustScore);
-    for (final entry in syncedPlatforms.entries) {
-      await prefs.setBool('ss_sync_${entry.key}', entry.value);
-    }
-  }
-
-  void toggleSync(String platformId) {
-    syncedPlatforms[platformId] = !(syncedPlatforms[platformId] ?? false);
-    _saveData();
-  }
-
-  // Progressive Base Coins: 5s=5, 10s=12, 25s=30, 50s=65, 60s=80
   int get baseCoins {
     if (watchSeconds >= 60) return 80;
     if (watchSeconds >= 50) return 65;
@@ -50,84 +32,178 @@ class CoinEngine {
     return 0;
   }
 
-  // Multiplier: Base 1.0x + Like (0.5x) + Comment (0.5x) + Sub/Follow (1.0x) = Max 3.0x
   double get multiplier {
     double m = 1.0;
-    if (liked) m += 0.5;
-    if (commented) m += 0.5;
-    if (subscribed) m += 1.0;
-    return m;
+    if (watchSeconds >= 60) {
+      m = 2.25;
+    } else if (watchSeconds >= 50) {
+      m = 1.8;
+    } else if (watchSeconds >= 25) {
+      m = 1.4;
+    } else if (watchSeconds >= 10) {
+      m = 1.15;
+    }
+    if (likedCurrent) m += 0.35;
+    if (subscribedCurrent) m += 0.40;
+    return m > 3.0 ? 3.0 : double.parse(m.toStringAsFixed(2));
   }
 
-  // Capped at 180 coins at 60s with 3.0x full combo
-  int get sessionReward {
-    if (baseCoins == 0) return 0;
-    if (watchSeconds >= 60 && multiplier >= 3.0) return 180;
-    final calc = (baseCoins * multiplier).round();
-    return calc > 180 ? 180 : calc;
-  }
-
+  int get sessionReward => (baseCoins * multiplier).round();
   bool get canLikeOrComment => watchSeconds >= 25;
-  bool get canSubscribe => watchSeconds >= 50;
+  bool get canSubscribeOrFollow => watchSeconds >= 50;
 
-  int get likeUnlockRemaining => (25 - watchSeconds).clamp(0, 25);
-  int get subUnlockRemaining => (50 - watchSeconds).clamp(0, 50);
+  Future<void> init() async {
+    final prefs = await SharedPreferences.getInstance();
+    coins = prefs.getInt('ss_coins') ?? 0;
+    trustScore = prefs.getInt('ss_trust') ?? 100;
+    for (final key in syncedHandles.keys) {
+      syncedHandles[key] = prefs.getString('ss_handle_$key') ?? '';
+    }
+    notifyListeners();
 
-  void tickSecond() {
-    if (watchSeconds < 60) {
-      watchSeconds++;
+    await _connectFirebase(prefs);
+    startTimer();
+  }
+
+  Future<void> _connectFirebase(SharedPreferences prefs) async {
+    try {
+      User? user = FirebaseAuth.instance.currentUser;
+      if (user == null) {
+        final cred = await FirebaseAuth.instance.signInAnonymously();
+        user = cred.user;
+      }
+      if (user != null) {
+        deviceUid = user.uid;
+        final docRef = FirebaseFirestore.instance.collection('users').doc(deviceUid);
+        final snap = await docRef.get();
+
+        if (snap.exists && snap.data() != null) {
+          final data = snap.data()!;
+          final cloudCoins = (data['coins'] as num?)?.toInt() ?? coins;
+          final cloudTrust = (data['trustScore'] as num?)?.toInt() ?? trustScore;
+          // Enforce negative balance lock from cloud even if app data was cleared
+          coins = cloudCoins < coins ? cloudCoins : (cloudCoins > coins ? cloudCoins : coins);
+          trustScore = cloudTrust;
+          if (data['syncedHandles'] is Map) {
+            final map = Map<String, dynamic>.from(data['syncedHandles']);
+            for (final k in syncedHandles.keys) {
+              if ((map[k] ?? '').toString().isNotEmpty) {
+                syncedHandles[k] = map[k].toString();
+                await prefs.setString('ss_handle_$k', syncedHandles[k]!);
+              }
+            }
+          }
+          await prefs.setInt('ss_coins', coins);
+          await prefs.setInt('ss_trust', trustScore);
+        } else {
+          await docRef.set({
+            'coins': coins,
+            'trustScore': trustScore,
+            'syncedHandles': syncedHandles,
+            'createdAt': FieldValue.serverTimestamp(),
+            'updatedAt': FieldValue.serverTimestamp(),
+          }, SetOptions(merge: true));
+        }
+        isCloudSynced = true;
+        notifyListeners();
+      }
+    } catch (_) {
+      isCloudSynced = false;
+      notifyListeners();
     }
   }
 
-  // Returns penalty message if anti-cheat triggered, otherwise null
-  String? toggleLike() {
-    if (!canLikeOrComment) return null;
-    if (liked) {
-      liked = false;
-      return _applyAntiCheatPenalty('Unlike detected! -200 Coins & -15% Trust');
-    } else {
-      liked = true;
-      return null;
-    }
+  void startTimer() {
+    _timer?.cancel();
+    _timer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (watchSeconds < 60) {
+        watchSeconds++;
+        notifyListeners();
+      }
+    });
   }
 
-  String? toggleComment() {
-    if (!canLikeOrComment) return null;
-    commented = !commented;
-    return null;
-  }
-
-  String? toggleSubscribe() {
-    if (!canSubscribe) return null;
-    if (subscribed) {
-      subscribed = false;
-      return _applyAntiCheatPenalty('Unfollow/Unsub detected! -200 Coins & -15% Trust');
-    } else {
-      subscribed = true;
-      return null;
-    }
-  }
-
-  String _applyAntiCheatPenalty(String reason) {
-    totalCoins -= 200; // Negative balance supported
-    trustScore = (trustScore - 15).clamp(0, 100);
-    _saveData();
-    return reason;
-  }
-
-  int claimSession() {
-    final earned = sessionReward;
-    if (earned <= 0) return 0;
-    totalCoins += earned;
-    resetSession();
-    _saveData();
-    return earned;
-  }
-
-  void resetSession() {
+  void resetSessionForNewVideo() {
     watchSeconds = 0;
-    liked = false;
-    commented = false;
-    subscribed = false;
+    likedCurrent = false;
+    subscribedCurrent = false;
+    notifyListeners();
+  }
+
+  Future<void> claimCurrentSession() async {
+    final earned = sessionReward;
+    if (earned <= 0) return;
+    coins += earned;
+    resetSessionForNewVideo();
+    await _persist();
+  }
+
+  Future<String?> toggleLike() async {
+    if (!canLikeOrComment) return 'Watch 25s to unlock Like & Comment';
+    if (!likedCurrent) {
+      likedCurrent = true;
+      notifyListeners();
+      return null;
+    } else {
+      likedCurrent = false;
+      coins -= 200;
+      trustScore = (trustScore - 15).clamp(0, 100);
+      await _persist();
+      return 'Anti-Cheat: -200 coins for unliking!';
+    }
+  }
+
+  Future<String?> toggleSubscribe() async {
+    if (!canSubscribeOrFollow) return 'Watch 50s to unlock Sub & Follow';
+    if (!subscribedCurrent) {
+      subscribedCurrent = true;
+      notifyListeners();
+      return null;
+    } else {
+      subscribedCurrent = false;
+      coins -= 200;
+      trustScore = (trustScore - 20).clamp(0, 100);
+      await _persist();
+      return 'Anti-Cheat: -200 coins for unfollowing!';
+    }
+  }
+
+  Future<void> updateSyncedHandle(String platform, String handle) async {
+    final clean = handle.trim();
+    if (clean.isEmpty || syncedHandles[platform] == clean) return;
+    syncedHandles[platform] = clean;
+    notifyListeners();
+    await _persist();
+  }
+
+  Future<void> _persist() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setInt('ss_coins', coins);
+    await prefs.setInt('ss_trust', trustScore);
+    for (final e in syncedHandles.entries) {
+      await prefs.setString('ss_handle_${e.key}', e.value);
+    }
+    notifyListeners();
+
+    if (deviceUid != 'local') {
+      try {
+        await FirebaseFirestore.instance.collection('users').doc(deviceUid).set({
+          'coins': coins,
+          'trustScore': trustScore,
+          'syncedHandles': syncedHandles,
+          'updatedAt': FieldValue.serverTimestamp(),
+        }, SetOptions(merge: true));
+        isCloudSynced = true;
+      } catch (_) {
+        isCloudSynced = false;
+      }
+      notifyListeners();
+    }
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
   }
 }
