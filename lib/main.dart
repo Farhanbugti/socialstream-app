@@ -144,9 +144,25 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
     final uri = Uri.tryParse(url);
     if (uri == null || uri.pathSegments.isEmpty) return;
     final seg = uri.pathSegments.first;
+
+    if (_active.name == 'YouTube' || _active.name == 'TikTok') {
+      if (seg.startsWith('@') && seg.length > 2) {
+        _engine.updateSyncedHandle(_active.name, seg);
+      }
+      return;
+    }
+
     const ignored = {
       'web',
       'unified',
+      'detail',
+      'discover',
+      'video',
+      'videos',
+      'tag',
+      'tags',
+      'music',
+      'friends',
       'm',
       'mobile',
       'watch',
@@ -154,6 +170,10 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
       'explore',
       'reel',
       'reels',
+      'stories',
+      'story',
+      'p',
+      'tv',
       'home',
       'feed',
       'login',
@@ -162,6 +182,7 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
       'results',
       'notifications',
       'messages',
+      'direct',
       'trending',
       'gaming',
       'live',
@@ -172,8 +193,21 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
       'tos',
       'privacy',
       'i',
+      'intent',
+      'share',
+      'sharer',
+      'status',
+      'hashtag',
+      'bookmarks',
+      'lists',
+      'communities',
+      'premium',
+      'pages',
+      'groups',
+      'events',
+      'marketplace',
     };
-    if (!ignored.contains(seg.toLowerCase()) && seg.length > 2) {
+    if (!ignored.contains(seg.toLowerCase()) && !seg.contains('.') && seg.length > 2) {
       final formatted = seg.startsWith('@') ? seg : '@$seg';
       _engine.updateSyncedHandle(_active.name, formatted);
     }
@@ -482,6 +516,7 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
               GestureDetector(
                 onTap: () {
                   setState(() => _manualBrowseMode = true);
+                  _engine.setTimerPaused(false);
                   _webController.loadRequest(Uri.parse(_active.url));
                   _showSnack(
                     syncedHandle.isEmpty
