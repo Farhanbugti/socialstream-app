@@ -126,6 +126,7 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
     final seg = uri.pathSegments.first;
     const ignored = {
       'web',
+      'unified',
       'm',
       'mobile',
       'watch',
@@ -146,6 +147,10 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
       'live',
       'foryou',
       'following',
+      'settings',
+      'help',
+      'tos',
+      'privacy',
       'i',
     };
     if (!ignored.contains(seg.toLowerCase()) && seg.length > 2) {
@@ -353,9 +358,16 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
             ),
             const SizedBox(height: 8),
             Text(
-              'Trust Score: ${_engine.trustScore}%  •  ID: ${_engine.deviceUid.length > 8 ? _engine.deviceUid.substring(0, 8) : _engine.deviceUid}',
+              'Trust Score: ${_engine.trustScore}%  •  ID: ${_engine.deviceUid.length > 10 ? _engine.deviceUid.substring(0, 10) : _engine.deviceUid}',
               style: const TextStyle(fontSize: 11.5, color: Colors.white60),
             ),
+            if (_engine.lastError.isNotEmpty) ...[
+              const SizedBox(height: 4),
+              Text(
+                'Status: ${_engine.lastError}',
+                style: const TextStyle(fontSize: 10.5, color: Colors.orangeAccent),
+              ),
+            ],
             const Divider(height: 16, color: Colors.white12),
             ..._platforms.map((p) {
               final handle = _engine.syncedHandles[p.name] ?? '';
