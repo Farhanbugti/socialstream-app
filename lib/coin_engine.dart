@@ -6,21 +6,19 @@ import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 
-class CampaignItem {
-  final String id;
-  final String ownerUid;
+class PoolCreator {
+  final String uid;
   final String platform;
   final String handle;
   final String targetUrl;
-  final int remainingViews;
+  final int availableCoins;
 
-  const CampaignItem({
-    required this.id,
-    required this.ownerUid,
+  const PoolCreator({
+    required this.uid,
     required this.platform,
     required this.handle,
     required this.targetUrl,
-    required this.remainingViews,
+    required this.availableCoins,
   });
 }
 
@@ -53,8 +51,7 @@ class CoinEngine extends ChangeNotifier {
     '@share',
   };
 
-  static const int boostCost = 250;
-  static const int viewsPerBoost = 5;
+  static const int minPoolCoins = 30;
 
   int coins = 0;
   int watchSeconds = 0;
@@ -64,16 +61,24 @@ class CoinEngine extends ChangeNotifier {
   bool subscribedCurrent = false;
   bool isCloudSynced = false;
   bool isLoadingPool = false;
-  bool isTimerPaused = true;
+  bool autoCircle = true;
   String syncStatus = 'Connecting...';
   String lastError = '';
   String deviceUid = 'local';
 
-  CampaignItem? activeCampaign;
-  int activeCampaignCount = 0;
-  final Set<String> _viewedCampaignIds = {};
+  PoolCreator? activeCreator;
+  int liveCreatorsCount = 0;
+  final Set<String> _viewedCreatorUids = {};
 
   final Map<String, String> syncedHandles = {
+    'YouTube': '',
+    'TikTok': '',
+    'Instagram': '',
+    'Facebook': '',
+    'X': '',
+  };
+
+  final Map<String, String> syncedUrls = {
     'YouTube': '',
     'TikTok': '',
     'Instagram': '',
@@ -117,9 +122,12 @@ class CoinEngine extends ChangeNotifier {
   int get sessionReward => (baseCoins * multiplier).round();
   bool get canLikeOrComment => watchSeconds >= likeUnlockSeconds;
   bool get canSubscribeOrFollow => watchSeconds >= subUnlockSeconds;
+  bool get isUserLiveInPool => autoCircle && coins >= minPoolCoins;
 
-  void setTimerPaused(bool paused) {
-    isTimerPaused = paused;
+  void toggleAutoCircle() async {
+    autoCircle = !autoCircle;
+    notifyListeners();
+    await _persist();
   }
 
   void updateVideoFormat(String platform, String url) {
@@ -140,17 +148,22 @@ class CoinEngine extends ChangeNotifier {
     final prefs = await SharedPreferences.getInstance();
     coins = prefs.getInt('ss_coins') ?? 0;
     trustScore = prefs.getInt('ss_trust') ?? 100;
+    autoCircle = prefs.getBool('ss_auto_circle') ?? true;
     deviceUid = prefs.getString('ss_device_uid') ?? 'local';
 
     bool cleanedAny = false;
     for (final key in syncedHandles.keys) {
       final saved = prefs.getString('ss_handle_$key') ?? '';
+      final savedUrl = prefs.getString('ss_url_$key') ?? '';
       if (_invalidHandles.contains(saved.toLowerCase())) {
         syncedHandles[key] = '';
+        syncedUrls[key] = '';
         await prefs.remove('ss_handle_$key');
+        await prefs.remove('ss_url_$key');
         cleanedAny = true;
       } else {
         syncedHandles[key] = saved;
+        syncedUrls[key] = savedUrl;
       }
     }
     notifyListeners();
@@ -213,6 +226,9 @@ class CoinEngine extends ChangeNotifier {
         final cloudTrust = (data['trustScore'] as num?)?.toInt() ?? trustScore;
         coins = cloudCoins;
         trustScore = cloudTrust;
+        if (data['autoCircle'] is bool) {
+          autoCircle = data['autoCircle'] as bool;
+        }
 
         if (data['syncedHandles'] is Map) {
           final map = Map<String, dynamic>.from(data['syncedHandles']);
@@ -224,13 +240,25 @@ class CoinEngine extends ChangeNotifier {
             }
           }
         }
+        if (data['syncedUrls'] is Map) {
+          final urlMap = Map<String, dynamic>.from(data['syncedUrls']);
+          for (final k in syncedUrls.keys) {
+            final u = (urlMap[k] ?? '').toString();
+            if (u.isNotEmpty) {
+              syncedUrls[k] = u;
+              await prefs.setString('ss_url_$k', u);
+            }
+          }
+        }
         await prefs.setInt('ss_coins', coins);
         await prefs.setInt('ss_trust', trustScore);
       } else {
         await docRef.set({
           'coins': coins,
           'trustScore': trustScore,
+          'autoCircle': autoCircle,
           'syncedHandles': syncedHandles,
+          'syncedUrls': syncedUrls,
           'createdAt': FieldValue.serverTimestamp(),
           'updatedAt': FieldValue.serverTimestamp(),
         }, SetOptions(merge: true)).timeout(const Duration(seconds: 20));
@@ -254,62 +282,10 @@ class CoinEngine extends ChangeNotifier {
     }
   }
 
-  Future<CampaignItem?> loadPoolForPlatform(String platform) async {
-    isLoadingPool = true;
-    notifyListeners();
-    try {
-      await _ensureFirebaseReady();
-      final snap = await FirebaseFirestore.instance
-          .collection('campaigns')
-          .limit(50)
-          .get()
-          .timeout(const Duration(seconds: 15));
-
-      final List<CampaignItem> matching = [];
-      for (final doc in snap.docs) {
-        final data = doc.data();
-        final p = (data['platform'] ?? '').toString();
-        final rem = (data['remainingViews'] as num?)?.toInt() ?? 0;
-        final url = (data['targetUrl'] ?? '').toString();
-        if (p == platform && rem > 0 && url.isNotEmpty) {
-          matching.add(
-            CampaignItem(
-              id: doc.id,
-              ownerUid: (data['ownerUid'] ?? '').toString(),
-              platform: p,
-              handle: (data['handle'] ?? '').toString(),
-              targetUrl: url,
-              remainingViews: rem,
-            ),
-          );
-        }
-      }
-
-      activeCampaignCount = matching.length;
-      if (matching.isEmpty) {
-        activeCampaign = null;
-        isTimerPaused = true;
-      } else {
-        final unseen = matching.where((c) => !_viewedCampaignIds.contains(c.id)).toList();
-        final pool = unseen.isNotEmpty ? unseen : matching;
-        activeCampaign = pool[Random().nextInt(pool.length)];
-        isTimerPaused = false;
-        updateVideoFormat(platform, activeCampaign!.targetUrl);
-      }
-    } catch (_) {
-      activeCampaign = null;
-      activeCampaignCount = 0;
-      isTimerPaused = true;
-    }
-    isLoadingPool = false;
-    notifyListeners();
-    return activeCampaign;
-  }
-
-  String _buildTargetUrl(String platform, String handle, String currentUrl) {
+  String _buildTargetUrl(String platform, String handle, String savedUrl) {
     final cleanHandle = handle.startsWith('@') ? handle : '@$handle';
     final plainUser = cleanHandle.replaceFirst('@', '');
-    final uri = Uri.tryParse(currentUrl);
+    final uri = Uri.tryParse(savedUrl);
 
     if (uri != null && uri.pathSegments.isNotEmpty) {
       final host = uri.host.toLowerCase();
@@ -325,11 +301,11 @@ class CoinEngine extends ChangeNotifier {
         'accounts'
       }.contains(first);
       if (!isGeneric) {
-        if (platform == 'YouTube' && host.contains('youtube.com')) return currentUrl;
-        if (platform == 'TikTok' && host.contains('tiktok.com')) return currentUrl;
-        if (platform == 'Instagram' && host.contains('instagram.com')) return currentUrl;
-        if (platform == 'Facebook' && host.contains('facebook.com')) return currentUrl;
-        if (platform == 'X' && (host.contains('x.com') || host.contains('twitter.com'))) return currentUrl;
+        if (platform == 'YouTube' && host.contains('youtube.com')) return savedUrl;
+        if (platform == 'TikTok' && host.contains('tiktok.com')) return savedUrl;
+        if (platform == 'Instagram' && host.contains('instagram.com')) return savedUrl;
+        if (platform == 'Facebook' && host.contains('facebook.com')) return savedUrl;
+        if (platform == 'X' && (host.contains('x.com') || host.contains('twitter.com'))) return savedUrl;
       }
     }
 
@@ -349,38 +325,63 @@ class CoinEngine extends ChangeNotifier {
     }
   }
 
-  Future<String> createZeroLinkBoost(String platform, String currentUrl) async {
-    final handle = syncedHandles[platform] ?? '';
-    if (handle.isEmpty) {
-      return 'Open your $platform profile first to auto-sync!';
-    }
-    if (coins < boostCost) {
-      return 'Need $boostCost Coins to Boost (You have $coins)';
-    }
-
+  Future<PoolCreator?> loadPoolForPlatform(String platform) async {
+    isLoadingPool = true;
+    notifyListeners();
     try {
       await _ensureFirebaseReady();
-      final targetUrl = _buildTargetUrl(platform, handle, currentUrl);
+      final snap = await FirebaseFirestore.instance
+          .collection('users')
+          .limit(60)
+          .get()
+          .timeout(const Duration(seconds: 15));
 
-      coins -= boostCost;
-      await _persist();
+      final List<PoolCreator> activeList = [];
+      for (final doc in snap.docs) {
+        if (doc.id == deviceUid) continue;
+        final data = doc.data();
+        final userCoins = (data['coins'] as num?)?.toInt() ?? 0;
+        final circleEnabled = data['autoCircle'] != false;
+        if (!circleEnabled || userCoins < minPoolCoins) continue;
 
-      await FirebaseFirestore.instance.collection('campaigns').add({
-        'ownerUid': deviceUid,
-        'platform': platform,
-        'handle': handle,
-        'targetUrl': targetUrl,
-        'remainingViews': viewsPerBoost,
-        'totalViews': viewsPerBoost,
-        'coinsSpent': boostCost,
-        'createdAt': FieldValue.serverTimestamp(),
-      }).timeout(const Duration(seconds: 15));
+        if (data['syncedHandles'] is Map) {
+          final handlesMap = Map<String, dynamic>.from(data['syncedHandles']);
+          final handle = (handlesMap[platform] ?? '').toString().trim();
+          if (handle.isNotEmpty && !_invalidHandles.contains(handle.toLowerCase())) {
+            String savedUrl = '';
+            if (data['syncedUrls'] is Map) {
+              final urlsMap = Map<String, dynamic>.from(data['syncedUrls']);
+              savedUrl = (urlsMap[platform] ?? '').toString().trim();
+            }
+            activeList.add(
+              PoolCreator(
+                uid: doc.id,
+                platform: platform,
+                handle: handle,
+                targetUrl: _buildTargetUrl(platform, handle, savedUrl),
+                availableCoins: userCoins,
+              ),
+            );
+          }
+        }
+      }
 
-      await loadPoolForPlatform(platform);
-      return 'Boost Live! $handle added to $platform Pool ($viewsPerBoost views)';
+      liveCreatorsCount = activeList.length;
+      if (activeList.isEmpty) {
+        activeCreator = null;
+      } else {
+        final unseen = activeList.where((c) => !_viewedCreatorUids.contains(c.uid)).toList();
+        final pool = unseen.isNotEmpty ? unseen : activeList;
+        activeCreator = pool[Random().nextInt(pool.length)];
+        updateVideoFormat(platform, activeCreator!.targetUrl);
+      }
     } catch (_) {
-      return 'Network slow—check connection and retry Boost';
+      activeCreator = null;
+      liveCreatorsCount = 0;
     }
+    isLoadingPool = false;
+    notifyListeners();
+    return activeCreator;
   }
 
   Future<String> redeemVoucherCode(String rawCode) async {
@@ -415,7 +416,7 @@ class CoinEngine extends ChangeNotifier {
 
       coins += addedCoins;
       await _persist();
-      return '+$addedCoins Universal Coins added to your wallet!';
+      return '+$addedCoins Coins added! Your synced profiles are LIVE in the circle.';
     } catch (e) {
       final msg = e.toString().replaceAll('Exception:', '').trim();
       return msg.isEmpty ? 'Could not redeem code' : msg;
@@ -425,7 +426,7 @@ class CoinEngine extends ChangeNotifier {
   void startTimer() {
     _timer?.cancel();
     _timer = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (!isTimerPaused && watchSeconds < targetSeconds) {
+      if (watchSeconds < targetSeconds) {
         watchSeconds++;
         notifyListeners();
       }
@@ -439,32 +440,49 @@ class CoinEngine extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<CampaignItem?> claimCurrentSession(String currentPlatform) async {
+  Future> claimCurrentSession(String currentPlatform) async {
     final earned = sessionReward;
-    if (earned <= 0) return activeCampaign;
+    if (earned <= 0) {
+      return {'creator': activeCreator, 'transferred': false, 'gained': 0};
+    }
 
-    final completedCampaign = activeCampaign;
+    final supportedCreator = activeCreator;
     coins += earned;
     resetSessionForNewVideo();
     await _persist();
 
-    if (completedCampaign != null) {
-      _viewedCampaignIds.add(completedCampaign.id);
+    bool transferredFromCreator = false;
+    if (supportedCreator != null) {
+      _viewedCreatorUids.add(supportedCreator.uid);
       try {
         await _ensureFirebaseReady();
-        final nextRem = (completedCampaign.remainingViews - 1).clamp(0, 999999);
-        await FirebaseFirestore.instance
-            .collection('campaigns')
-            .doc(completedCampaign.id)
-            .update({'remainingViews': nextRem});
+        final creatorRef = FirebaseFirestore.instance.collection('users').doc(supportedCreator.uid);
+        await FirebaseFirestore.instance.runTransaction((tx) async {
+          final snap = await tx.get(creatorRef);
+          if (snap.exists && snap.data() != null) {
+            final currentOtherCoins = (snap.data()!['coins'] as num?)?.toInt() ?? 0;
+            final updatedOtherCoins = (currentOtherCoins - earned).clamp(0, 999999999);
+            tx.update(creatorRef, {
+              'coins': updatedOtherCoins,
+              'updatedAt': FieldValue.serverTimestamp(),
+            });
+          }
+        }).timeout(const Duration(seconds: 12));
+        transferredFromCreator = true;
       } catch (_) {}
     }
 
-    return await loadPoolForPlatform(currentPlatform);
+    final nextCreator = await loadPoolForPlatform(currentPlatform);
+    return {
+      'creator': nextCreator,
+      'transferred': transferredFromCreator,
+      'gained': earned,
+      'fromHandle': supportedCreator?.handle ?? '',
+    };
   }
 
   Future<String?> toggleLike() async {
-    if (!canLikeOrComment) return 'Watch ${likeUnlockSeconds}s to unlock Like';
+    if (!canLikeOrComment) return 'Watch ${likeUnlockSeconds}s to unlock Like & Comment';
     if (!likedCurrent) {
       likedCurrent = true;
       notifyListeners();
@@ -479,7 +497,7 @@ class CoinEngine extends ChangeNotifier {
   }
 
   Future<String?> toggleSubscribe() async {
-    if (!canSubscribeOrFollow) return 'Watch ${subUnlockSeconds}s to unlock Sub';
+    if (!canSubscribeOrFollow) return 'Watch ${subUnlockSeconds}s to unlock Sub & Follow';
     if (!subscribedCurrent) {
       subscribedCurrent = true;
       notifyListeners();
@@ -493,24 +511,35 @@ class CoinEngine extends ChangeNotifier {
     }
   }
 
-  Future<void> updateSyncedHandle(String platform, String handle) async {
+  Future<String?> updateSyncedHandle(String platform, String handle, String profileUrl) async {
     final clean = handle.trim();
-    if (clean.isEmpty ||
-        _invalidHandles.contains(clean.toLowerCase()) ||
-        syncedHandles[platform] == clean) {
-      return;
+    if (clean.isEmpty || _invalidHandles.contains(clean.toLowerCase())) {
+      return null;
     }
+    final isNew = syncedHandles[platform] != clean;
     syncedHandles[platform] = clean;
+    syncedUrls[platform] = profileUrl;
     notifyListeners();
     await _persist();
+
+    if (isNew) {
+      return isUserLiveInPool
+          ? '$platform synced ($clean) — LIVE in Circle!'
+          : '$platform synced ($clean) — Earn 30 Coins to go LIVE!';
+    }
+    return null;
   }
 
   Future<void> _persist() async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setInt('ss_coins', coins);
     await prefs.setInt('ss_trust', trustScore);
+    await prefs.setBool('ss_auto_circle', autoCircle);
     for (final e in syncedHandles.entries) {
       await prefs.setString('ss_handle_${e.key}', e.value);
+    }
+    for (final e in syncedUrls.entries) {
+      await prefs.setString('ss_url_${e.key}', e.value);
     }
     notifyListeners();
 
@@ -520,7 +549,9 @@ class CoinEngine extends ChangeNotifier {
         await FirebaseFirestore.instance.collection('users').doc(deviceUid).set({
           'coins': coins,
           'trustScore': trustScore,
+          'autoCircle': autoCircle,
           'syncedHandles': syncedHandles,
+          'syncedUrls': syncedUrls,
           'updatedAt': FieldValue.serverTimestamp(),
         }, SetOptions(merge: true));
         isCloudSynced = true;
