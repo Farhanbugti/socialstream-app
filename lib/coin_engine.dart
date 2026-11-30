@@ -1,10 +1,19 @@
 import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 
 class CoinEngine extends ChangeNotifier {
+  static const FirebaseOptions firebaseOptions = FirebaseOptions(
+    apiKey: 'AIzaSyBn1-VRjo43nqL3918pbNiTvW1XIf9KNY8',
+    appId: '1:1087913514045:android:7bfa79fefb313ada5f8654',
+    messagingSenderId: '1087913514045',
+    projectId: 'socialstream-live',
+    storageBucket: 'socialstream-live.firebasestorage.app',
+  );
+
   int coins = 0;
   int watchSeconds = 0;
   int trustScore = 100;
@@ -72,31 +81,41 @@ class CoinEngine extends ChangeNotifier {
     startTimer();
   }
 
+  Future<void> _ensureFirebaseReady() async {
+    if (Firebase.apps.isEmpty) {
+      await Firebase.initializeApp(options: firebaseOptions);
+    }
+  }
+
   Future<void> retryCloudSync() async {
     syncStatus = 'Connecting...';
     notifyListeners();
     try {
+      await _ensureFirebaseReady();
       final prefs = await SharedPreferences.getInstance();
+
       User? user = FirebaseAuth.instance.currentUser;
       if (user == null) {
         final cred = await FirebaseAuth.instance
             .signInAnonymously()
-            .timeout(const Duration(seconds: 15));
+            .timeout(const Duration(seconds: 20));
         user = cred.user;
       }
+
       if (user != null) {
         deviceUid = user.uid;
         notifyListeners();
 
         final docRef = FirebaseFirestore.instance.collection('users').doc(deviceUid);
-        final snap = await docRef.get().timeout(const Duration(seconds: 15));
+        final snap = await docRef.get().timeout(const Duration(seconds: 20));
 
         if (snap.exists && snap.data() != null) {
           final data = snap.data()!;
           final cloudCoins = (data['coins'] as num?)?.toInt() ?? coins;
           final cloudTrust = (data['trustScore'] as num?)?.toInt() ?? trustScore;
-          coins = cloudCoins < coins ? cloudCoins : (cloudCoins > coins ? cloudCoins : coins);
+          coins = cloudCoins;
           trustScore = cloudTrust;
+
           if (data['syncedHandles'] is Map) {
             final map = Map<String, dynamic>.from(data['syncedHandles']);
             for (final k in syncedHandles.keys) {
@@ -116,18 +135,21 @@ class CoinEngine extends ChangeNotifier {
             'syncedHandles': syncedHandles,
             'createdAt': FieldValue.serverTimestamp(),
             'updatedAt': FieldValue.serverTimestamp(),
-          }, SetOptions(merge: true)).timeout(const Duration(seconds: 15));
+          }, SetOptions(merge: true)).timeout(const Duration(seconds: 20));
         }
+
         isCloudSynced = true;
         syncStatus = 'Firebase Locked';
         notifyListeners();
       }
     } catch (e) {
       isCloudSynced = false;
-      final err = e.toString();
+      final err = e.toString().toLowerCase();
       if (err.contains('permission-denied')) {
         syncStatus = 'Rules Locked';
-      } else if (err.contains('TimeoutException') || err.contains('network')) {
+      } else if (err.contains('operation-not-allowed')) {
+        syncStatus = 'Enable Anon Auth';
+      } else if (err.contains('timeout') || err.contains('network') || err.contains('unavailable')) {
         syncStatus = 'Slow Net (Tap)';
       } else {
         syncStatus = 'Retry Sync';
@@ -212,6 +234,7 @@ class CoinEngine extends ChangeNotifier {
 
     if (deviceUid != 'local') {
       try {
+        await _ensureFirebaseReady();
         await FirebaseFirestore.instance.collection('users').doc(deviceUid).set({
           'coins': coins,
           'trustScore': trustScore,
