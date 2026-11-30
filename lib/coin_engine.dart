@@ -33,7 +33,26 @@ class CoinEngine extends ChangeNotifier {
     storageBucket: 'socialstream-live.firebasestorage.app',
   );
 
-  static const Set<String> _invalidHandles = {'@web', '@unified'};
+  static const Set<String> _invalidHandles = {
+    '@web',
+    '@unified',
+    '@detail',
+    '@discover',
+    '@video',
+    '@tag',
+    '@music',
+    '@friends',
+    '@foryou',
+    '@following',
+    '@reels',
+    '@stories',
+    '@explore',
+    '@watch',
+    '@shorts',
+    '@status',
+    '@share',
+  };
+
   static const int boostCost = 250;
   static const int viewsPerBoost = 5;
 
@@ -45,6 +64,7 @@ class CoinEngine extends ChangeNotifier {
   bool subscribedCurrent = false;
   bool isCloudSynced = false;
   bool isLoadingPool = false;
+  bool isTimerPaused = true;
   String syncStatus = 'Connecting...';
   String lastError = '';
   String deviceUid = 'local';
@@ -98,6 +118,10 @@ class CoinEngine extends ChangeNotifier {
   bool get canLikeOrComment => watchSeconds >= likeUnlockSeconds;
   bool get canSubscribeOrFollow => watchSeconds >= subUnlockSeconds;
 
+  void setTimerPaused(bool paused) {
+    isTimerPaused = paused;
+  }
+
   void updateVideoFormat(String platform, String url) {
     final lower = url.toLowerCase();
     final detectedShort = platform == 'TikTok' ||
@@ -118,11 +142,13 @@ class CoinEngine extends ChangeNotifier {
     trustScore = prefs.getInt('ss_trust') ?? 100;
     deviceUid = prefs.getString('ss_device_uid') ?? 'local';
 
+    bool cleanedAny = false;
     for (final key in syncedHandles.keys) {
       final saved = prefs.getString('ss_handle_$key') ?? '';
       if (_invalidHandles.contains(saved.toLowerCase())) {
         syncedHandles[key] = '';
         await prefs.remove('ss_handle_$key');
+        cleanedAny = true;
       } else {
         syncedHandles[key] = saved;
       }
@@ -130,6 +156,9 @@ class CoinEngine extends ChangeNotifier {
     notifyListeners();
 
     await retryCloudSync();
+    if (cleanedAny) {
+      await _persist();
+    }
     await loadPoolForPlatform(initialPlatform);
     startTimer();
   }
@@ -259,15 +288,18 @@ class CoinEngine extends ChangeNotifier {
       activeCampaignCount = matching.length;
       if (matching.isEmpty) {
         activeCampaign = null;
+        isTimerPaused = true;
       } else {
         final unseen = matching.where((c) => !_viewedCampaignIds.contains(c.id)).toList();
         final pool = unseen.isNotEmpty ? unseen : matching;
         activeCampaign = pool[Random().nextInt(pool.length)];
+        isTimerPaused = false;
         updateVideoFormat(platform, activeCampaign!.targetUrl);
       }
     } catch (_) {
       activeCampaign = null;
       activeCampaignCount = 0;
+      isTimerPaused = true;
     }
     isLoadingPool = false;
     notifyListeners();
@@ -282,7 +314,16 @@ class CoinEngine extends ChangeNotifier {
     if (uri != null && uri.pathSegments.isNotEmpty) {
       final host = uri.host.toLowerCase();
       final first = uri.pathSegments.first.toLowerCase();
-      final isGeneric = {'web', 'unified', 'home', 'feed', 'explore', 'login', 'accounts'}.contains(first);
+      final isGeneric = {
+        'web',
+        'unified',
+        'detail',
+        'home',
+        'feed',
+        'explore',
+        'login',
+        'accounts'
+      }.contains(first);
       if (!isGeneric) {
         if (platform == 'YouTube' && host.contains('youtube.com')) return currentUrl;
         if (platform == 'TikTok' && host.contains('tiktok.com')) return currentUrl;
@@ -314,7 +355,7 @@ class CoinEngine extends ChangeNotifier {
       return 'Open your $platform profile first to auto-sync!';
     }
     if (coins < boostCost) {
-      return 'Need $boostCost Coins to Boost (You have$coins)';
+      return 'Need $boostCost Coins to Boost (You have $coins)';
     }
 
     try {
@@ -384,7 +425,7 @@ class CoinEngine extends ChangeNotifier {
   void startTimer() {
     _timer?.cancel();
     _timer = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (watchSeconds < targetSeconds) {
+      if (!isTimerPaused && watchSeconds < targetSeconds) {
         watchSeconds++;
         notifyListeners();
       }
