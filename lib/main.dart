@@ -7,15 +7,9 @@ import 'coin_engine.dart';
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   try {
-    await Firebase.initializeApp(
-      options: const FirebaseOptions(
-        apiKey: 'AIzaSyBn1-VRjo43nqL3918pbNiTvW1XIf9KNY8',
-        appId: '1:1087913514045:android:7bfa79fefb313ada5f8654',
-        messagingSenderId: '1087913514045',
-        projectId: 'socialstream-live',
-        storageBucket: 'socialstream-live.firebasestorage.app',
-      ),
-    );
+    if (Firebase.apps.isEmpty) {
+      await Firebase.initializeApp(options: CoinEngine.firebaseOptions);
+    }
   } catch (_) {}
   SystemChrome.setSystemUIOverlayStyle(
     const SystemUiOverlayStyle(
