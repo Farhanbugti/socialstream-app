@@ -65,9 +65,11 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
   late final WebViewController _webController;
   Timer? _urlPollTimer;
   String _lastPolledUrl = '';
+  String _activeCreatorChannelPrefix = '';
   int _selectedIndex = 0;
   bool _showSyncDrawer = false;
   bool _isLoadingPage = true;
+  bool _isRedirectingCreator = false;
 
   static const List<PlatformConfig> _platforms = [
     PlatformConfig(
@@ -113,12 +115,73 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
         lower.contains('servicelogin');
   }
 
+  bool _isPlatformHomeUrl(String url) {
+    final clean = url.toLowerCase().replaceAll(RegExp(r'/$'), '');
+    final base = _active.url.toLowerCase().replaceAll(RegExp(r'/$'), '');
+    return clean == base || clean == '$base/feed' || clean == '$base/foryou';
+  }
+
+  bool _isAllowedCreatorUrl(String url) {
+    if (_isSignInFlow(url) || _isPlatformHomeUrl(url)) return true;
+    final lower = url.toLowerCase();
+    final creator = _engine.activeCreator;
+    if (creator != null) {
+      final target = creator.targetUrl.toLowerCase();
+      final handle = creator.handle.toLowerCase();
+      if (target.isNotEmpty && lower.contains(target)) return true;
+      if (handle.isNotEmpty && lower.contains(handle)) return true;
+    }
+    if (_activeCreatorChannelPrefix.isNotEmpty &&
+        lower.contains(_activeCreatorChannelPrefix)) {
+      return true;
+    }
+    if ((lower.contains('/watch?') || lower.contains('/shorts/') || lower.contains('/video/')) &&
+        _activeCreatorChannelPrefix.isNotEmpty &&
+        _lastPolledUrl.toLowerCase().contains(_activeCreatorChannelPrefix)) {
+      return true;
+    }
+    return false;
+  }
+
+  Future<void> _enforceCircleOnlyIfNeeded(String url) async {
+    if (!_engine.autoCircle || _isRedirectingCreator) return;
+    if (_isAllowedCreatorUrl(url)) return;
+
+    _isRedirectingCreator = true;
+    try {
+      var creator = _engine.activeCreator;
+      creator ??= await _engine.skipToNextCreator(_active.name);
+      if (creator != null && creator.targetUrl.isNotEmpty) {
+        _setCreatorTarget(creator.targetUrl, creator.handle);
+        await _engine.onWebUrlUpdated(_active.name, creator.targetUrl);
+        _webController.loadRequest(Uri.parse(creator.targetUrl));
+        _showSnack('Circle ON: Showing creators only (turn Circle OFF to browse any channel)');
+      }
+    } finally {
+      Future.delayed(const Duration(seconds: 2), () {
+        _isRedirectingCreator = false;
+      });
+    }
+  }
+
+  void _setCreatorTarget(String targetUrl, String handle) {
+    _lastPolledUrl = targetUrl;
+    if (handle.trim().isNotEmpty) {
+      _activeCreatorChannelPrefix = handle.trim().toLowerCase();
+    } else {
+      _activeCreatorChannelPrefix = targetUrl.toLowerCase();
+    }
+  }
+
   @override
   void initState() {
     super.initState();
     _engine.onAutoClaimed = (res) {
       if (!mounted) return;
-      if (res.creator != null && !_isSignInFlow(_lastPolledUrl)) {
+      if (_engine.autoCircle &&
+          res.creator != null &&
+          !_isSignInFlow(_lastPolledUrl)) {
+        _setCreatorTarget(res.creator!.targetUrl, res.creator!.handle);
         _webController.loadRequest(Uri.parse(res.creator!.targetUrl));
       }
       _showSnack(
@@ -143,6 +206,7 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
             _engine.onWebUrlUpdated(_active.name, url);
             if (mounted) setState(() => _isLoadingPage = false);
             _autoDetectProfileFromUrl(url);
+            _enforceCircleOnlyIfNeeded(url);
           },
         ),
       );
@@ -161,6 +225,7 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
           _lastPolledUrl = currentUrl;
           await _engine.onWebUrlUpdated(_active.name, currentUrl);
           await _autoDetectProfileFromUrl(currentUrl);
+          await _enforceCircleOnlyIfNeeded(currentUrl);
         }
       } catch (_) {}
     });
@@ -168,10 +233,50 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
 
   Future<void> _bootPlatform(String platformName) async {
     await _engine.init(initialPlatform: platformName);
+    if (_engine.autoCircle) {
+      var creator = _engine.activeCreator;
+      creator ??= await _engine.skipToNextCreator(platformName);
+      if (creator != null && creator.targetUrl.isNotEmpty) {
+        _setCreatorTarget(creator.targetUrl, creator.handle);
+        await _engine.onWebUrlUpdated(platformName, creator.targetUrl);
+        _webController.loadRequest(Uri.parse(creator.targetUrl));
+        return;
+      }
+    }
+    _activeCreatorChannelPrefix = '';
     final target = _active.url;
     _lastPolledUrl = target;
     await _engine.onWebUrlUpdated(platformName, target);
     _webController.loadRequest(Uri.parse(target));
+  }
+
+  Future<void> _handleToggleCircle() async {
+    await Future.sync(() => _engine.toggleAutoCircle());
+    if (mounted) {
+      setState(() => _showSyncDrawer = false);
+    }
+
+    if (_engine.autoCircle) {
+      await _engine.loadPoolForPlatform(_active.name);
+      var creator = _engine.activeCreator;
+      creator ??= await _engine.skipToNextCreator(_active.name);
+      if (creator != null && creator.targetUrl.isNotEmpty) {
+        _setCreatorTarget(creator.targetUrl, creator.handle);
+        await _engine.onWebUrlUpdated(_active.name, creator.targetUrl);
+        _webController.loadRequest(Uri.parse(creator.targetUrl));
+        _showSnack('Circle ON: Showing creators only (${creator.handle})');
+      } else {
+        _showSnack('Circle ON: Creators-only mode active');
+      }
+    } else {
+      _activeCreatorChannelPrefix = '';
+      _engine.resetSessionForNewVideo();
+      final target = _active.url;
+      _lastPolledUrl = target;
+      await _engine.onWebUrlUpdated(_active.name, target);
+      _webController.loadRequest(Uri.parse(target));
+      _showSnack('Circle OFF: Free browsing — watch any channel');
+    }
   }
 
   Future<void> _autoDetectProfileFromUrl(String url) async {
@@ -265,11 +370,21 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
     final js = isSubscribe
         ? """
           (function() {
+            function fireClick(el) {
+              if (!el) return;
+              try {
+                el.dispatchEvent(new PointerEvent('pointerdown', {bubbles: true, cancelable: true}));
+                el.dispatchEvent(new MouseEvent('mousedown', {bubbles: true, cancelable: true}));
+                el.dispatchEvent(new PointerEvent('pointerup', {bubbles: true, cancelable: true}));
+                el.dispatchEvent(new MouseEvent('mouseup', {bubbles: true, cancelable: true}));
+              } catch (e) {}
+              el.click();
+            }
             var btns = document.querySelectorAll('button, [role="button"]');
             for (var i = 0; i < btns.length; i++) {
               var txt = (btns[i].innerText || btns[i].getAttribute('aria-label') || '').trim().toLowerCase();
               if (txt === 'subscribe' || txt === 'follow' || txt.indexOf('subscribe to') === 0) {
-                btns[i].click();
+                fireClick(btns[i]);
                 return 'CLICKED';
               }
             }
@@ -282,15 +397,48 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
         """
         : """
           (function() {
+            function fireClick(el) {
+              if (!el) return;
+              try {
+                el.dispatchEvent(new PointerEvent('pointerdown', {bubbles: true, cancelable: true}));
+                el.dispatchEvent(new MouseEvent('mousedown', {bubbles: true, cancelable: true}));
+                el.dispatchEvent(new PointerEvent('pointerup', {bubbles: true, cancelable: true}));
+                el.dispatchEvent(new MouseEvent('mouseup', {bubbles: true, cancelable: true}));
+              } catch (e) {}
+              el.click();
+            }
+
+            var directSelectors = [
+              'like-button-view-model button',
+              'segmented-like-dislike-button-view-model button:first-of-type',
+              'ytm-segmented-like-dislike-button-renderer button:first-of-type',
+              '#like-button button',
+              'button[aria-label*="like this video" i]',
+              'button[aria-label*="i like this" i]'
+            ];
+            for (var s = 0; s < directSelectors.length; s++) {
+              var el = document.querySelector(directSelectors[s]);
+              if (el) {
+                if (el.getAttribute('aria-pressed') === 'true') return 'ALREADY_LIKED';
+                fireClick(el);
+                return 'CLICKED';
+              }
+            }
+
             var btns = document.querySelectorAll('button, [role="button"]');
             for (var i = 0; i < btns.length; i++) {
               var lbl = (btns[i].getAttribute('aria-label') || btns[i].innerText || '').trim().toLowerCase();
-              var pressed = btns[i].getAttribute('aria-pressed');
-              if (pressed === 'true') return 'ALREADY_LIKED';
-              if (lbl.indexOf('like this') === 0 || lbl === 'like') {
-                btns[i].click();
+              if (!lbl || lbl.indexOf('dislike') !== -1 || lbl.indexOf('comment') !== -1) continue;
+              if (btns[i].getAttribute('aria-pressed') === 'true') return 'ALREADY_LIKED';
+              if (lbl.indexOf('like this') !== -1 || lbl === 'like') {
+                fireClick(btns[i]);
                 return 'CLICKED';
               }
+            }
+
+            var bodyTxt = (document.body.innerText || '').toLowerCase();
+            if (bodyTxt.indexOf('sign in') !== -1) {
+              return 'SIGN_IN_NEEDED';
             }
             return 'NOT_FOUND';
           })();
@@ -300,7 +448,7 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
       final res = await _webController.runJavaScriptReturningResult(js);
       final status = res.toString().replaceAll('"', '');
       if (status == 'SIGN_IN_NEEDED') {
-        _showSnack('Bonus applied! Sign in on ${_active.name} so real subs count too.');
+        _showSnack('Bonus applied! Sign in on ${_active.name} so real likes & subs count too.');
       }
     } catch (_) {}
   }
@@ -308,11 +456,12 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
   Future<void> _handleSkipNext() async {
     final nextCreator = await _engine.skipToNextCreator(_active.name);
     if (nextCreator != null) {
-      _lastPolledUrl = nextCreator.targetUrl;
+      _setCreatorTarget(nextCreator.targetUrl, nextCreator.handle);
       await _engine.onWebUrlUpdated(_active.name, nextCreator.targetUrl);
       _webController.loadRequest(Uri.parse(nextCreator.targetUrl));
       _showSnack('Skipped to ${nextCreator.handle}');
     } else {
+      _activeCreatorChannelPrefix = '';
       _lastPolledUrl = _active.url;
       await _engine.onWebUrlUpdated(_active.name, _active.url);
       _webController.loadRequest(Uri.parse(_active.url));
@@ -329,6 +478,19 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
     _engine.resetSessionForNewVideo();
     final pName = _platforms[index].name;
     await _engine.loadPoolForPlatform(pName);
+
+    if (_engine.autoCircle) {
+      var creator = _engine.activeCreator;
+      creator ??= await _engine.skipToNextCreator(pName);
+      if (creator != null && creator.targetUrl.isNotEmpty) {
+        _setCreatorTarget(creator.targetUrl, creator.handle);
+        await _engine.onWebUrlUpdated(pName, creator.targetUrl);
+        _webController.loadRequest(Uri.parse(creator.targetUrl));
+        return;
+      }
+    }
+
+    _activeCreatorChannelPrefix = '';
     final target = _platforms[index].url;
     _lastPolledUrl = target;
     await _engine.onWebUrlUpdated(pName, target);
@@ -811,7 +973,7 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
                   onTap: () => _switchPlatform(index),
                   child: Container(
                     margin: const EdgeInsets.symmetric(vertical: 6),
-                    padding: const EdgeInsets.symmetric(horizontal: 11),
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
                     decoration: BoxDecoration(
                       color: active ? p.accent.withOpacity(0.18) : const Color(0xFF181820),
                       borderRadius: BorderRadius.circular(20),
@@ -823,7 +985,7 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
                     child: Row(
                       children: [
                         Icon(p.icon, size: 15, color: active ? p.accent : Colors.white70),
-                        const SizedBox(width: 5),
+                        const SizedBox(width: 4),
                         Text(
                           p.name,
                           style: TextStyle(
@@ -839,11 +1001,45 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
               },
             ),
           ),
-          const SizedBox(width: 6),
+          const SizedBox(width: 5),
+          GestureDetector(
+            onTap: _handleToggleCircle,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
+              decoration: BoxDecoration(
+                color: _engine.autoCircle
+                    ? const Color(0xFFFFB300).withOpacity(0.22)
+                    : const Color(0xFF181820),
+                borderRadius: BorderRadius.circular(18),
+                border: Border.all(
+                  color: _engine.autoCircle ? const Color(0xFFFFB300) : Colors.white24,
+                ),
+              ),
+              child: Row(
+                children: [
+                  Icon(
+                    _engine.autoCircle ? Icons.radio_button_checked : Icons.radio_button_off,
+                    size: 13,
+                    color: _engine.autoCircle ? const Color(0xFFFFD54F) : Colors.white60,
+                  ),
+                  const SizedBox(width: 4),
+                  Text(
+                    _engine.autoCircle ? 'Circle ON' : 'Circle OFF',
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                      color: _engine.autoCircle ? const Color(0xFFFFD54F) : Colors.white70,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(width: 5),
           GestureDetector(
             onTap: () => setState(() => _showSyncDrawer = !_showSyncDrawer),
             child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
               decoration: BoxDecoration(
                 color: const Color(0xFF181820),
                 borderRadius: BorderRadius.circular(18),
@@ -877,7 +1073,7 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
     final statusLabel = userLive
         ? 'LIVE (Sharing Coins)'
         : (_engine.coins >= CoinEngine.minPoolCoins && !_engine.autoCircle
-            ? 'Tap Circle: OFF to go LIVE'
+            ? 'Turn Circle ON to go LIVE'
             : 'Need 30 Coins');
 
     return ConstrainedBox(
@@ -909,7 +1105,7 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
                     Row(
                       children: [
                         GestureDetector(
-                          onTap: () => _engine.toggleAutoCircle(),
+                          onTap: _handleToggleCircle,
                           child: Container(
                             padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                             decoration: BoxDecoration(
@@ -1174,9 +1370,11 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
 
   Widget _buildFloatingEarningPill(bool isNegative) {
     final modeTag = _engine.isShortVideo ? 'Short' : 'Long';
-    final subStatusText = _engine.isWatchingEligibleContent
-        ? '$modeTag ${_engine.watchSeconds}/${_engine.targetSeconds}s • ${_engine.multiplier}x'
-        : 'Open a video to earn';
+    final subStatusText = !_engine.autoCircle
+        ? 'Circle OFF • Free Browse'
+        : (_engine.isWatchingEligibleContent
+            ? '$modeTag ${_engine.watchSeconds}/${_engine.targetSeconds}s • ${_engine.multiplier}x'
+            : 'Open a creator video');
 
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
@@ -1218,7 +1416,9 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
                   style: TextStyle(
                     fontSize: 10,
                     fontWeight: FontWeight.w600,
-                    color: _engine.isWatchingEligibleContent ? _active.accent : Colors.white54,
+                    color: _engine.autoCircle && _engine.isWatchingEligibleContent
+                        ? _active.accent
+                        : Colors.white54,
                   ),
                 ),
               ],
@@ -1261,7 +1461,10 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
             onTap: _engine.sessionReward > 0
                 ? () async {
                     final res = await _engine.claimCurrentSession(_active.name);
-                    if (res.creator != null && !_isSignInFlow(_lastPolledUrl)) {
+                    if (_engine.autoCircle &&
+                        res.creator != null &&
+                        !_isSignInFlow(_lastPolledUrl)) {
+                      _setCreatorTarget(res.creator!.targetUrl, res.creator!.handle);
                       _webController.loadRequest(Uri.parse(res.creator!.targetUrl));
                     }
                     _showSnack(
