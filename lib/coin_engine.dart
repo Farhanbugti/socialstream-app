@@ -75,7 +75,6 @@ class CoinEngine extends ChangeNotifier {
   bool isShortVideo = false;
   bool likedCurrent = false;
   bool subscribedCurrent = false;
-  bool hasPageInteraction = false;
   bool isWatchingEligibleContent = false;
   bool isCloudSynced = false;
   bool isLoadingPool = false;
@@ -84,12 +83,16 @@ class CoinEngine extends ChangeNotifier {
   String lastError = '';
   String deviceUid = 'local';
   String activePlatform = 'YouTube';
+  String recoveryPin = '';
+  String referredByCode = '';
+  bool referralRewardGranted = false;
   String _currentContentUrl = '';
   bool _isClaiming = false;
 
   PoolCreator? activeCreator;
   int liveCreatorsCount = 0;
   final Set<String> _viewedCreatorUids = {};
+  List<String> activityLogs = [];
 
   void Function(ClaimResult result)? onAutoClaimed;
 
@@ -114,6 +117,13 @@ class CoinEngine extends ChangeNotifier {
   int get targetSeconds => isShortVideo ? 30 : 60;
   int get likeUnlockSeconds => isShortVideo ? 15 : 25;
   int get subUnlockSeconds => isShortVideo ? 25 : 50;
+
+  String get myInviteCode {
+    final clean = deviceUid.replaceAll(RegExp(r'[^a-zA-Z0-9]'), '').toUpperCase();
+    if (clean.isEmpty || clean == 'LOCAL') return 'SS-WAIT';
+    final padded = clean.padRight(6, 'X');
+    return 'SS-${padded.substring(0, 6)}';
+  }
 
   int get baseCoins {
     if (isShortVideo) {
@@ -147,11 +157,18 @@ class CoinEngine extends ChangeNotifier {
   bool get canSubscribeOrFollow => watchSeconds >= subUnlockSeconds;
   bool get isUserLiveInPool => autoCircle && coins >= minPoolCoins;
 
-  void registerWebInteraction() {
-    if (!hasPageInteraction) {
-      hasPageInteraction = true;
-      notifyListeners();
+  void _addLocalLog(String entry) {
+    activityLogs.insert(0, entry);
+    if (activityLogs.length > 15) {
+      activityLogs = activityLogs.sublist(0, 15);
     }
+  }
+
+  String _myPrimaryTag() {
+    for (final val in syncedHandles.values) {
+      if (val.isNotEmpty) return val;
+    }
+    return myInviteCode;
   }
 
   void toggleAutoCircle() async {
@@ -219,6 +236,10 @@ class CoinEngine extends ChangeNotifier {
     trustScore = prefs.getInt('ss_trust') ?? 100;
     autoCircle = prefs.getBool('ss_auto_circle') ?? true;
     deviceUid = prefs.getString('ss_device_uid') ?? 'local';
+    recoveryPin = prefs.getString('ss_recovery_pin') ?? '';
+    referredByCode = prefs.getString('ss_referred_by') ?? '';
+    referralRewardGranted = prefs.getBool('ss_ref_granted') ?? false;
+    activityLogs = prefs.getStringList('ss_activity_logs') ?? [];
 
     bool cleanedAny = false;
     for (final key in syncedHandles.keys) {
@@ -291,12 +312,22 @@ class CoinEngine extends ChangeNotifier {
 
       if (snap.exists && snap.data() != null) {
         final data = snap.data()!;
-        final cloudCoins = (data['coins'] as num?)?.toInt() ?? coins;
-        final cloudTrust = (data['trustScore'] as num?)?.toInt() ?? trustScore;
-        coins = cloudCoins;
-        trustScore = cloudTrust;
+        coins = (data['coins'] as num?)?.toInt() ?? coins;
+        trustScore = (data['trustScore'] as num?)?.toInt() ?? trustScore;
         if (data['autoCircle'] is bool) {
           autoCircle = data['autoCircle'] as bool;
+        }
+        if (data['recoveryPin'] is String && (data['recoveryPin'] as String).isNotEmpty) {
+          recoveryPin = data['recoveryPin'] as String;
+        }
+        if (data['referredByCode'] is String && (data['referredByCode'] as String).isNotEmpty) {
+          referredByCode = data['referredByCode'] as String;
+        }
+        if (data['referralRewardGranted'] is bool) {
+          referralRewardGranted = data['referralRewardGranted'] as bool;
+        }
+        if (data['activityLogs'] is List) {
+          activityLogs = List<String>.from(data['activityLogs']);
         }
 
         if (data['syncedHandles'] is Map) {
@@ -321,11 +352,18 @@ class CoinEngine extends ChangeNotifier {
         }
         await prefs.setInt('ss_coins', coins);
         await prefs.setInt('ss_trust', trustScore);
+        await prefs.setString('ss_recovery_pin', recoveryPin);
+        await prefs.setStringList('ss_activity_logs', activityLogs);
       } else {
         await docRef.set({
           'coins': coins,
           'trustScore': trustScore,
           'autoCircle': autoCircle,
+          'inviteCode': myInviteCode,
+          'recoveryPin': recoveryPin,
+          'referredByCode': referredByCode,
+          'referralRewardGranted': referralRewardGranted,
+          'activityLogs': activityLogs,
           'syncedHandles': syncedHandles,
           'syncedUrls': syncedUrls,
           'createdAt': FieldValue.serverTimestamp(),
@@ -454,6 +492,147 @@ class CoinEngine extends ChangeNotifier {
     return activeCreator;
   }
 
+  Future<PoolCreator?> skipToNextCreator(String currentPlatform) async {
+    if (activeCreator != null) {
+      _viewedCreatorUids.add(activeCreator!.uid);
+    }
+    resetSessionForNewVideo();
+    return await loadPoolForPlatform(currentPlatform);
+  }
+
+  Future<String> setRecoveryPin(String rawPin) async {
+    final pin = rawPin.trim();
+    if (!RegExp(r'^\d{4}$').hasMatch(pin)) {
+      return 'Enter an exact 4-digit number PIN';
+    }
+    recoveryPin = pin;
+    await _persist();
+    return '4-Digit Recovery PIN saved!';
+  }
+
+  Future<String> restoreWalletByHandleAndPin(String rawHandle, String rawPin) async {
+    final cleanHandle = rawHandle.trim().toLowerCase().replaceFirst('@', '');
+    final pin = rawPin.trim();
+    if (cleanHandle.isEmpty || !RegExp(r'^\d{4}$').hasMatch(pin)) {
+      return 'Enter your synced @handle and 4-digit PIN';
+    }
+
+    try {
+      await _ensureFirebaseReady();
+      final snap = await FirebaseFirestore.instance
+          .collection('users')
+          .limit(100)
+          .get()
+          .timeout(const Duration(seconds: 15));
+
+      for (final doc in snap.docs) {
+        final data = doc.data();
+        final docPin = (data['recoveryPin'] ?? '').toString();
+        if (docPin != pin) continue;
+
+        if (data['syncedHandles'] is Map) {
+          final handlesMap = Map<String, dynamic>.from(data['syncedHandles']);
+          bool matched = false;
+          for (final val in handlesMap.values) {
+            final normalized = val.toString().trim().toLowerCase().replaceFirst('@', '');
+            if (normalized.isNotEmpty && normalized == cleanHandle) {
+              matched = true;
+              break;
+            }
+          }
+          if (matched) {
+            final restoredCoins = (data['coins'] as num?)?.toInt() ?? 0;
+            coins = restoredCoins;
+            trustScore = (data['trustScore'] as num?)?.toInt() ?? 100;
+            recoveryPin = pin;
+            for (final k in syncedHandles.keys) {
+              final h = (handlesMap[k] ?? '').toString();
+              if (h.isNotEmpty) syncedHandles[k] = h;
+            }
+            if (data['syncedUrls'] is Map) {
+              final urlMap = Map<String, dynamic>.from(data['syncedUrls']);
+              for (final k in syncedUrls.keys) {
+                final u = (urlMap[k] ?? '').toString();
+                if (u.isNotEmpty) syncedUrls[k] = u;
+              }
+            }
+            if (data['activityLogs'] is List) {
+              activityLogs = List<String>.from(data['activityLogs']);
+            }
+            _addLocalLog('Wallet restored ($coins Coins)');
+            await _persist();
+            return 'Success! Restored $coins Coins to this phone.';
+          }
+        }
+      }
+      return 'No wallet matched that @handle and PIN';
+    } catch (_) {
+      return 'Network error while restoring wallet';
+    }
+  }
+
+  Future<String> applyInviteCode(String rawCode) async {
+    final code = rawCode.trim().toUpperCase();
+    if (code.isEmpty || !code.startsWith('SS-')) {
+      return 'Enter a valid invite code (e.g. SS-XXXXXX)';
+    }
+    if (code == myInviteCode) {
+      return 'You cannot use your own invite code';
+    }
+    if (referralRewardGranted || referredByCode.isNotEmpty) {
+      return 'Invite code already applied on this device';
+    }
+
+    referredByCode = code;
+    await _persist();
+    await _checkAndGrantReferralBonus();
+    return referralRewardGranted
+        ? '+50 Bonus Coins unlocked for both you and your friend!'
+        : 'Invite code linked! Earn 30 Coins to unlock +50 Bonus Coins.';
+  }
+
+  Future<void> _checkAndGrantReferralBonus() async {
+    if (referralRewardGranted || referredByCode.isEmpty || coins < minPoolCoins) {
+      return;
+    }
+    try {
+      await _ensureFirebaseReady();
+      final snap = await FirebaseFirestore.instance
+          .collection('users')
+          .where('inviteCode', isEqualTo: referredByCode)
+          .limit(1)
+          .get()
+          .timeout(const Duration(seconds: 12));
+
+      if (snap.docs.isNotEmpty) {
+        final refDoc = snap.docs.first;
+        if (refDoc.id != deviceUid) {
+          await FirebaseFirestore.instance.runTransaction((tx) async {
+            final fresh = await tx.get(refDoc.reference);
+            if (fresh.exists && fresh.data() != null) {
+              final rCoins = (fresh.data()!['coins'] as num?)?.toInt() ?? 0;
+              final rLogs = fresh.data()!['activityLogs'] is List
+                  ? List<String>.from(fresh.data()!['activityLogs'])
+                  : <String>[];
+              rLogs.insert(0, '+50 Coins • Friend (${_myPrimaryTag()}) reached 30 Coins!');
+              if (rLogs.length > 15) rLogs.removeRange(15, rLogs.length);
+              tx.update(refDoc.reference, {
+                'coins': rCoins + 50,
+                'activityLogs': rLogs,
+                'updatedAt': FieldValue.serverTimestamp(),
+              });
+            }
+          });
+        }
+      }
+
+      coins += 50;
+      referralRewardGranted = true;
+      _addLocalLog('+50 Coins • Invite referral bonus');
+      await _persist();
+    } catch (_) {}
+  }
+
   Future<String> redeemVoucherCode(String rawCode) async {
     final code = rawCode.trim().toUpperCase();
     if (code.isEmpty) return 'Enter a valid voucher code';
@@ -485,7 +664,9 @@ class CoinEngine extends ChangeNotifier {
       }).timeout(const Duration(seconds: 15));
 
       coins += addedCoins;
+      _addLocalLog('+$addedCoins Coins • Voucher ($code)');
       await _persist();
+      await _checkAndGrantReferralBonus();
       return '+$addedCoins Coins added! Your synced profiles are LIVE in the circle.';
     } catch (e) {
       final msg = e.toString().replaceAll('Exception:', '').trim();
@@ -519,7 +700,6 @@ class CoinEngine extends ChangeNotifier {
     watchSeconds = 0;
     likedCurrent = false;
     subscribedCurrent = false;
-    hasPageInteraction = false;
     notifyListeners();
   }
 
@@ -534,13 +714,25 @@ class CoinEngine extends ChangeNotifier {
 
     _isClaiming = true;
     final supportedCreator = activeCreator;
+    final wasLiked = likedCurrent;
+    final wasSubbed = subscribedCurrent;
+    final targetLabel = supportedCreator != null
+        ? supportedCreator.handle
+        : '$currentPlatform video';
+
     coins += earned;
+    _addLocalLog('+$earned Coins • Watched $targetLabel');
     resetSessionForNewVideo();
     await _persist();
+    await _checkAndGrantReferralBonus();
 
     bool transferredFromCreator = false;
     if (supportedCreator != null) {
       _viewedCreatorUids.add(supportedCreator.uid);
+      final viewerTag = _myPrimaryTag();
+      final actionDesc = wasSubbed
+          ? 'watched & subbed'
+          : (wasLiked ? 'watched & liked' : 'watched');
       try {
         await _ensureFirebaseReady();
         final creatorRef = FirebaseFirestore.instance.collection('users').doc(supportedCreator.uid);
@@ -549,8 +741,15 @@ class CoinEngine extends ChangeNotifier {
           if (snap.exists && snap.data() != null) {
             final currentOtherCoins = (snap.data()!['coins'] as num?)?.toInt() ?? 0;
             final updatedOtherCoins = (currentOtherCoins - earned).clamp(0, 999999999);
+            final cLogs = snap.data()!['activityLogs'] is List
+                ? List<String>.from(snap.data()!['activityLogs'])
+                : <String>[];
+            cLogs.insert(0, '-$earned Coins • $viewerTag $actionDesc ($currentPlatform)');
+            if (cLogs.length > 15) cLogs.removeRange(15, cLogs.length);
+
             tx.update(creatorRef, {
               'coins': updatedOtherCoins,
+              'activityLogs': cLogs,
               'updatedAt': FieldValue.serverTimestamp(),
             });
           }
@@ -573,9 +772,6 @@ class CoinEngine extends ChangeNotifier {
   Future<String?> toggleLike() async {
     if (!canLikeOrComment) return 'Watch ${likeUnlockSeconds}s to unlock Like & Comment';
     if (!likedCurrent) {
-      if (!hasPageInteraction) {
-        return 'Tap Like on the video above first!';
-      }
       likedCurrent = true;
       notifyListeners();
       return null;
@@ -583,6 +779,7 @@ class CoinEngine extends ChangeNotifier {
       likedCurrent = false;
       coins -= 200;
       trustScore = (trustScore - 15).clamp(0, 100);
+      _addLocalLog('-200 Coins • Anti-cheat unlike penalty');
       await _persist();
       return 'Anti-Cheat: -200 coins for unliking!';
     }
@@ -591,9 +788,6 @@ class CoinEngine extends ChangeNotifier {
   Future<String?> toggleSubscribe() async {
     if (!canSubscribeOrFollow) return 'Watch ${subUnlockSeconds}s to unlock Sub & Follow';
     if (!subscribedCurrent) {
-      if (!hasPageInteraction) {
-        return 'Tap Subscribe/Follow on the channel above first!';
-      }
       subscribedCurrent = true;
       notifyListeners();
       return null;
@@ -601,19 +795,26 @@ class CoinEngine extends ChangeNotifier {
       subscribedCurrent = false;
       coins -= 200;
       trustScore = (trustScore - 20).clamp(0, 100);
+      _addLocalLog('-200 Coins • Anti-cheat unfollow penalty');
       await _persist();
       return 'Anti-Cheat: -200 coins for unfollowing!';
     }
   }
 
-  Future<String?> updateSyncedHandle(String platform, String handle, String profileUrl) async {
-    final clean = handle.trim();
-    if (clean.isEmpty || _invalidHandles.contains(clean.toLowerCase())) {
+  Future<String?> updateSyncedHandle(String platform, String rawHandle, String profileUrl) async {
+    var clean = rawHandle.trim().replaceAll(' ', '');
+    if (clean.isEmpty) return null;
+    if (!clean.startsWith('@')) {
+      clean = '@$clean';
+    }
+    if (_invalidHandles.contains(clean.toLowerCase())) {
       return null;
     }
     final isNew = syncedHandles[platform] != clean;
     syncedHandles[platform] = clean;
-    syncedUrls[platform] = profileUrl;
+    syncedUrls[platform] = profileUrl.isNotEmpty
+        ? profileUrl
+        : _buildTargetUrl(platform, clean, '');
     notifyListeners();
     await _persist();
 
@@ -634,6 +835,10 @@ class CoinEngine extends ChangeNotifier {
     await prefs.setInt('ss_coins', coins);
     await prefs.setInt('ss_trust', trustScore);
     await prefs.setBool('ss_auto_circle', autoCircle);
+    await prefs.setString('ss_recovery_pin', recoveryPin);
+    await prefs.setString('ss_referred_by', referredByCode);
+    await prefs.setBool('ss_ref_granted', referralRewardGranted);
+    await prefs.setStringList('ss_activity_logs', activityLogs);
     for (final e in syncedHandles.entries) {
       await prefs.setString('ss_handle_${e.key}', e.value);
     }
@@ -649,6 +854,11 @@ class CoinEngine extends ChangeNotifier {
           'coins': coins,
           'trustScore': trustScore,
           'autoCircle': autoCircle,
+          'inviteCode': myInviteCode,
+          'recoveryPin': recoveryPin,
+          'referredByCode': referredByCode,
+          'referralRewardGranted': referralRewardGranted,
+          'activityLogs': activityLogs,
           'syncedHandles': syncedHandles,
           'syncedUrls': syncedUrls,
           'updatedAt': FieldValue.serverTimestamp(),
