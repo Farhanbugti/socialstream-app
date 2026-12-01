@@ -104,12 +104,21 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
 
   PlatformConfig get _active => _platforms[_selectedIndex];
 
+  bool _isSignInFlow(String url) {
+    final lower = url.toLowerCase();
+    return lower.contains('accounts.google.') ||
+        lower.contains('signin') ||
+        lower.contains('login') ||
+        lower.contains('oauth') ||
+        lower.contains('servicelogin');
+  }
+
   @override
   void initState() {
     super.initState();
     _engine.onAutoClaimed = (res) {
       if (!mounted) return;
-      if (res.creator != null) {
+      if (res.creator != null && !_isSignInFlow(_lastPolledUrl)) {
         _webController.loadRequest(Uri.parse(res.creator!.targetUrl));
       }
       _showSnack(
@@ -159,22 +168,21 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
 
   Future<void> _bootPlatform(String platformName) async {
     await _engine.init(initialPlatform: platformName);
-    final creator = _engine.activeCreator;
-    final target = creator?.targetUrl ?? _active.url;
+    final target = _active.url;
     _lastPolledUrl = target;
     await _engine.onWebUrlUpdated(platformName, target);
     _webController.loadRequest(Uri.parse(target));
   }
 
   Future<void> _autoDetectProfileFromUrl(String url) async {
-    // 1. Never auto-sync when viewing another creator from the pool
+    if (_isSignInFlow(url)) return;
+
     final poolCreatorHandle = _engine.activeCreator?.handle.toLowerCase() ?? '';
     if (poolCreatorHandle.isNotEmpty &&
         url.toLowerCase().contains(poolCreatorHandle)) {
       return;
     }
 
-    // 2. Never overwrite an already saved handle (user can change it via Edit)
     if ((_engine.syncedHandles[_active.name] ?? '').isNotEmpty) {
       return;
     }
@@ -305,6 +313,8 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
       _webController.loadRequest(Uri.parse(nextCreator.targetUrl));
       _showSnack('Skipped to ${nextCreator.handle}');
     } else {
+      _lastPolledUrl = _active.url;
+      await _engine.onWebUrlUpdated(_active.name, _active.url);
       _webController.loadRequest(Uri.parse(_active.url));
       _showSnack('Loaded fresh ${_active.name} feed');
     }
@@ -318,8 +328,8 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
     });
     _engine.resetSessionForNewVideo();
     final pName = _platforms[index].name;
-    final creator = await _engine.loadPoolForPlatform(pName);
-    final target = creator?.targetUrl ?? _platforms[index].url;
+    await _engine.loadPoolForPlatform(pName);
+    final target = _platforms[index].url;
     _lastPolledUrl = target;
     await _engine.onWebUrlUpdated(pName, target);
     _webController.loadRequest(Uri.parse(target));
@@ -367,11 +377,8 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
             if (existing.isNotEmpty)
               TextButton(
                 onPressed: () async {
-                  _engine.syncedHandles[p.name] = '';
-                  _engine.syncedUrls[p.name] = '';
-                  await _engine.retryCloudSync();
+                  await _engine.clearSyncedHandle(p.name);
                   if (ctx.mounted) Navigator.pop(ctx);
-                  setState(() {});
                   _showSnack('${p.name} handle cleared');
                 },
                 child: const Text('Clear', style: TextStyle(color: Color(0xFFFF5252))),
@@ -1254,7 +1261,7 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
             onTap: _engine.sessionReward > 0
                 ? () async {
                     final res = await _engine.claimCurrentSession(_active.name);
-                    if (res.creator != null) {
+                    if (res.creator != null && !_isSignInFlow(_lastPolledUrl)) {
                       _webController.loadRequest(Uri.parse(res.creator!.targetUrl));
                     }
                     _showSnack(
