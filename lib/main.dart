@@ -205,7 +205,6 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
             _lastPolledUrl = url;
             _engine.onWebUrlUpdated(_active.name, url);
             if (mounted) setState(() => _isLoadingPage = false);
-            _autoDetectProfileFromUrl(url);
             _enforceCircleOnlyIfNeeded(url);
           },
         ),
@@ -224,7 +223,6 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
             currentUrl != _lastPolledUrl) {
           _lastPolledUrl = currentUrl;
           await _engine.onWebUrlUpdated(_active.name, currentUrl);
-          await _autoDetectProfileFromUrl(currentUrl);
           await _enforceCircleOnlyIfNeeded(currentUrl);
         }
       } catch (_) {}
@@ -251,22 +249,20 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
   }
 
   Future<void> _handleToggleCircle() async {
-    await Future.sync(() => _engine.toggleAutoCircle());
+    await _engine.toggleAutoCircle();
     if (mounted) {
       setState(() => _showSyncDrawer = false);
     }
 
     if (_engine.autoCircle) {
-      await _engine.loadPoolForPlatform(_active.name);
-      var creator = _engine.activeCreator;
-      creator ??= await _engine.skipToNextCreator(_active.name);
+      final creator = await _engine.loadPoolForPlatform(_active.name);
       if (creator != null && creator.targetUrl.isNotEmpty) {
         _setCreatorTarget(creator.targetUrl, creator.handle);
         await _engine.onWebUrlUpdated(_active.name, creator.targetUrl);
         _webController.loadRequest(Uri.parse(creator.targetUrl));
-        _showSnack('Circle ON: Showing creators only (${creator.handle})');
+        _showSnack('Circle ON: Showing ${creator.handle} (${_engine.liveCreatorsCount} live creators)');
       } else {
-        _showSnack('Circle ON: Creators-only mode active');
+        _showSnack('Circle ON: No other creators with 30+ coins right now');
       }
     } else {
       _activeCreatorChannelPrefix = '';
@@ -276,93 +272,6 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
       await _engine.onWebUrlUpdated(_active.name, target);
       _webController.loadRequest(Uri.parse(target));
       _showSnack('Circle OFF: Free browsing — watch any channel');
-    }
-  }
-
-  Future<void> _autoDetectProfileFromUrl(String url) async {
-    if (_isSignInFlow(url)) return;
-
-    final poolCreatorHandle = _engine.activeCreator?.handle.toLowerCase() ?? '';
-    if (poolCreatorHandle.isNotEmpty &&
-        url.toLowerCase().contains(poolCreatorHandle)) {
-      return;
-    }
-
-    if ((_engine.syncedHandles[_active.name] ?? '').isNotEmpty) {
-      return;
-    }
-
-    final uri = Uri.tryParse(url);
-    if (uri == null || uri.pathSegments.isEmpty) return;
-    final seg = uri.pathSegments.first;
-
-    if (_active.name == 'YouTube' || _active.name == 'TikTok') {
-      if (seg.startsWith('@') && seg.length > 2) {
-        final msg = await _engine.updateSyncedHandle(_active.name, seg, url);
-        if (msg != null) _showSnack(msg);
-      }
-      return;
-    }
-
-    const ignored = {
-      'web',
-      'unified',
-      'detail',
-      'discover',
-      'video',
-      'videos',
-      'tag',
-      'tags',
-      'music',
-      'friends',
-      'm',
-      'mobile',
-      'watch',
-      'shorts',
-      'explore',
-      'reel',
-      'reels',
-      'stories',
-      'story',
-      'p',
-      'tv',
-      'home',
-      'feed',
-      'login',
-      'accounts',
-      'search',
-      'results',
-      'notifications',
-      'messages',
-      'direct',
-      'trending',
-      'gaming',
-      'live',
-      'foryou',
-      'following',
-      'settings',
-      'help',
-      'tos',
-      'privacy',
-      'i',
-      'intent',
-      'share',
-      'sharer',
-      'status',
-      'hashtag',
-      'bookmarks',
-      'lists',
-      'communities',
-      'premium',
-      'pages',
-      'groups',
-      'events',
-      'marketplace',
-    };
-    if (!ignored.contains(seg.toLowerCase()) && !seg.contains('.') && seg.length > 2) {
-      final formatted = seg.startsWith('@') ? seg : '@$seg';
-      final msg = await _engine.updateSyncedHandle(_active.name, formatted, url);
-      if (msg != null) _showSnack(msg);
     }
   }
 
@@ -459,7 +368,7 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
       _setCreatorTarget(nextCreator.targetUrl, nextCreator.handle);
       await _engine.onWebUrlUpdated(_active.name, nextCreator.targetUrl);
       _webController.loadRequest(Uri.parse(nextCreator.targetUrl));
-      _showSnack('Skipped to ${nextCreator.handle}');
+      _showSnack('Next creator: ${nextCreator.handle}');
     } else {
       _activeCreatorChannelPrefix = '';
       _lastPolledUrl = _active.url;
