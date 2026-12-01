@@ -167,6 +167,18 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
   }
 
   Future<void> _autoDetectProfileFromUrl(String url) async {
+    // 1. Never auto-sync when viewing another creator from the pool
+    final poolCreatorHandle = _engine.activeCreator?.handle.toLowerCase() ?? '';
+    if (poolCreatorHandle.isNotEmpty &&
+        url.toLowerCase().contains(poolCreatorHandle)) {
+      return;
+    }
+
+    // 2. Never overwrite an already saved handle (user can change it via Edit)
+    if ((_engine.syncedHandles[_active.name] ?? '').isNotEmpty) {
+      return;
+    }
+
     final uri = Uri.tryParse(url);
     if (uri == null || uri.pathSegments.isEmpty) return;
     final seg = uri.pathSegments.first;
@@ -327,14 +339,15 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
   }
 
   void _openSetHandleDialog(PlatformConfig p) {
-    final ctrl = TextEditingController(text: _engine.syncedHandles[p.name] ?? '');
+    final existing = _engine.syncedHandles[p.name] ?? '';
+    final ctrl = TextEditingController(text: existing);
     showDialog(
       context: context,
       builder: (ctx) {
         return AlertDialog(
           backgroundColor: const Color(0xFF16161E),
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-          title: Text('Set ${p.name} Handle', style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700)),
+          title: Text('Your ${p.name} Channel / Handle', style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700)),
           content: TextField(
             controller: ctrl,
             autofocus: true,
@@ -351,6 +364,18 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
             ),
           ),
           actions: [
+            if (existing.isNotEmpty)
+              TextButton(
+                onPressed: () async {
+                  _engine.syncedHandles[p.name] = '';
+                  _engine.syncedUrls[p.name] = '';
+                  await _engine.retryCloudSync();
+                  if (ctx.mounted) Navigator.pop(ctx);
+                  setState(() {});
+                  _showSnack('${p.name} handle cleared');
+                },
+                child: const Text('Clear', style: TextStyle(color: Color(0xFFFF5252))),
+              ),
             TextButton(
               onPressed: () => Navigator.pop(ctx),
               child: const Text('Cancel', style: TextStyle(color: Colors.white54)),
@@ -453,7 +478,7 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
                     controller: restoreHandleCtrl,
                     style: const TextStyle(fontSize: 13, color: Colors.white),
                     decoration: InputDecoration(
-                      hintText: 'Your synced @handle (e.g. @venomstechgaming)',
+                      hintText: 'Your synced @handle (e.g. @yourchannel)',
                       hintStyle: const TextStyle(color: Colors.white38, fontSize: 12),
                       filled: true,
                       fillColor: const Color(0xFF1B1B24),
@@ -939,27 +964,48 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
                         Text(p.name, style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600)),
                         const Spacer(),
                         if (handle.isNotEmpty) ...[
-                          Text(
-                            handle,
-                            style: const TextStyle(fontSize: 11.5, color: Color(0xFF00E676)),
+                          ConstrainedBox(
+                            constraints: const BoxConstraints(maxWidth: 115),
+                            child: Text(
+                              handle,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(fontSize: 11.5, color: Color(0xFF00E676)),
+                            ),
                           ),
                           const SizedBox(width: 6),
+                          if (userLive)
+                            Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                              decoration: BoxDecoration(
+                                color: const Color(0x2600E676),
+                                borderRadius: BorderRadius.circular(8),
+                              ),
+                              child: const Text(
+                                'LIVE',
+                                style: TextStyle(
+                                  fontSize: 9.5,
+                                  fontWeight: FontWeight.w800,
+                                  color: Color(0xFF00E676),
+                                ),
+                              ),
+                            ),
+                          const SizedBox(width: 5),
                         ],
                         GestureDetector(
                           onTap: () => _openSetHandleDialog(p),
                           child: Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                             decoration: BoxDecoration(
-                              color: handle.isEmpty ? Colors.white10 : const Color(0x2600E676),
+                              color: Colors.white10,
                               borderRadius: BorderRadius.circular(10),
                               border: Border.all(color: Colors.white12),
                             ),
                             child: Text(
-                              handle.isEmpty ? 'Set' : (userLive ? 'LIVE' : 'Edit'),
-                              style: TextStyle(
+                              handle.isEmpty ? 'Set' : 'Edit',
+                              style: const TextStyle(
                                 fontSize: 10.5,
                                 fontWeight: FontWeight.w700,
-                                color: handle.isEmpty ? Colors.white70 : const Color(0xFF00E676),
+                                color: Colors.white,
                               ),
                             ),
                           ),
