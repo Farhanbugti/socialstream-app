@@ -61,6 +61,7 @@ class StreamHomeScreen extends StatefulWidget {
 class _StreamHomeScreenState extends State<StreamHomeScreen> {
   final CoinEngine _engine = CoinEngine();
   final TextEditingController _voucherController = TextEditingController();
+  final TextEditingController _inviteController = TextEditingController();
   late final WebViewController _webController;
   Timer? _urlPollTimer;
   String _lastPolledUrl = '';
@@ -240,6 +241,63 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
     }
   }
 
+  Future<void> _triggerWebAutoEngage({required bool isSubscribe}) async {
+    final js = isSubscribe
+        ? """
+          (function() {
+            var btns = document.querySelectorAll('button, [role="button"]');
+            for (var i = 0; i < btns.length; i++) {
+              var txt = (btns[i].innerText || btns[i].getAttribute('aria-label') || '').trim().toLowerCase();
+              if (txt === 'subscribe' || txt === 'follow' || txt.indexOf('subscribe to') === 0) {
+                btns[i].click();
+                return 'CLICKED';
+              }
+            }
+            var bodyTxt = (document.body.innerText || '').toLowerCase();
+            if (bodyTxt.indexOf('sign in') !== -1 && bodyTxt.indexOf('subscribed') === -1) {
+              return 'SIGN_IN_NEEDED';
+            }
+            return 'NOT_FOUND';
+          })();
+        """
+        : """
+          (function() {
+            var btns = document.querySelectorAll('button, [role="button"]');
+            for (var i = 0; i < btns.length; i++) {
+              var lbl = (btns[i].getAttribute('aria-label') || btns[i].innerText || '').trim().toLowerCase();
+              var pressed = btns[i].getAttribute('aria-pressed');
+              if (pressed === 'true') return 'ALREADY_LIKED';
+              if (lbl.indexOf('like this') === 0 || lbl === 'like') {
+                btns[i].click();
+                return 'CLICKED';
+              }
+            }
+            return 'NOT_FOUND';
+          })();
+        """;
+
+    try {
+      final res = await _webController.runJavaScriptReturningResult(js);
+      final status = res.toString().replaceAll('"', '');
+      if (status == 'SIGN_IN_NEEDED') {
+        _showSnack('Bonus applied! Sign in on ${_active.name} so real subs count too.');
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _handleSkipNext() async {
+    final nextCreator = await _engine.skipToNextCreator(_active.name);
+    if (nextCreator != null) {
+      _lastPolledUrl = nextCreator.targetUrl;
+      await _engine.onWebUrlUpdated(_active.name, nextCreator.targetUrl);
+      _webController.loadRequest(Uri.parse(nextCreator.targetUrl));
+      _showSnack('Skipped to ${nextCreator.handle}');
+    } else {
+      _webController.loadRequest(Uri.parse(_active.url));
+      _showSnack('Loaded fresh ${_active.name} feed');
+    }
+  }
+
   Future<void> _switchPlatform(int index) async {
     if (_selectedIndex == index) return;
     setState(() {
@@ -265,6 +323,203 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
         behavior: SnackBarBehavior.floating,
         duration: const Duration(seconds: 3),
       ),
+    );
+  }
+
+  void _openSetHandleDialog(PlatformConfig p) {
+    final ctrl = TextEditingController(text: _engine.syncedHandles[p.name] ?? '');
+    showDialog(
+      context: context,
+      builder: (ctx) {
+        return AlertDialog(
+          backgroundColor: const Color(0xFF16161E),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+          title: Text('Set ${p.name} Handle', style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700)),
+          content: TextField(
+            controller: ctrl,
+            autofocus: true,
+            style: const TextStyle(fontSize: 13.5, color: Colors.white),
+            decoration: InputDecoration(
+              hintText: '@yourhandle',
+              hintStyle: const TextStyle(color: Colors.white38),
+              filled: true,
+              fillColor: const Color(0xFF1F1F2B),
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(12),
+                borderSide: BorderSide.none,
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Cancel', style: TextStyle(color: Colors.white54)),
+            ),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(backgroundColor: p.accent),
+              onPressed: () async {
+                final msg = await _engine.updateSyncedHandle(p.name, ctrl.text, '');
+                if (ctx.mounted) Navigator.pop(ctx);
+                if (msg != null) _showSnack(msg);
+              },
+              child: const Text('Save', style: TextStyle(color: Colors.white, fontWeight: FontWeight.w700)),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  void _openRecoveryPinDialog() {
+    final pinCtrl = TextEditingController(text: _engine.recoveryPin);
+    final restoreHandleCtrl = TextEditingController();
+    final restorePinCtrl = TextEditingController();
+    bool restoring = false;
+
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: const Color(0xFF14141C),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
+      ),
+      builder: (ctx) {
+        return StatefulBuilder(
+          builder: (ctx, setModalState) {
+            return Padding(
+              padding: EdgeInsets.only(
+                left: 16,
+                right: 16,
+                top: 16,
+                bottom: MediaQuery.of(ctx).viewInsets.bottom + 20,
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    '4-Digit Coins Recovery PIN',
+                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
+                  ),
+                  const SizedBox(height: 6),
+                  const Text(
+                    'Set a 4-digit secret PIN so you can restore your coins if you reinstall the app or change phones.',
+                    style: TextStyle(fontSize: 11.5, color: Colors.white60),
+                  ),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: pinCtrl,
+                          keyboardType: TextInputType.number,
+                          maxLength: 4,
+                          style: const TextStyle(fontSize: 14, color: Colors.white, letterSpacing: 4),
+                          decoration: InputDecoration(
+                            counterText: '',
+                            hintText: 'Enter 4-digit PIN',
+                            hintStyle: const TextStyle(color: Colors.white38, letterSpacing: 0),
+                            filled: true,
+                            fillColor: const Color(0xFF1B1B24),
+                            border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(12),
+                              borderSide: BorderSide.none,
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      ElevatedButton(
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: const Color(0xFF00C853),
+                          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+                        ),
+                        onPressed: () async {
+                          final msg = await _engine.setRecoveryPin(pinCtrl.text);
+                          if (ctx.mounted) Navigator.pop(ctx);
+                          _showSnack(msg, isWarning: !msg.contains('saved'));
+                        },
+                        child: const Text('Save PIN', style: TextStyle(color: Colors.white, fontWeight: FontWeight.w700)),
+                      ),
+                    ],
+                  ),
+                  const Divider(height: 22, color: Colors.white12),
+                  const Text(
+                    'Restore Old Wallet on This Phone',
+                    style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700),
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: restoreHandleCtrl,
+                    style: const TextStyle(fontSize: 13, color: Colors.white),
+                    decoration: InputDecoration(
+                      hintText: 'Your synced @handle (e.g. @venomstechgaming)',
+                      hintStyle: const TextStyle(color: Colors.white38, fontSize: 12),
+                      filled: true,
+                      fillColor: const Color(0xFF1B1B24),
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(12),
+                        borderSide: BorderSide.none,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: restorePinCtrl,
+                          keyboardType: TextInputType.number,
+                          maxLength: 4,
+                          style: const TextStyle(fontSize: 13.5, color: Colors.white, letterSpacing: 4),
+                          decoration: InputDecoration(
+                            counterText: '',
+                            hintText: 'Old 4-digit PIN',
+                            hintStyle: const TextStyle(color: Colors.white38, letterSpacing: 0, fontSize: 12),
+                            filled: true,
+                            fillColor: const Color(0xFF1B1B24),
+                            border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(12),
+                              borderSide: BorderSide.none,
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      ElevatedButton(
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: const Color(0xFFFFB300),
+                          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
+                        ),
+                        onPressed: restoring
+                            ? null
+                            : () async {
+                                setModalState(() => restoring = true);
+                                final msg = await _engine.restoreWalletByHandleAndPin(
+                                  restoreHandleCtrl.text,
+                                  restorePinCtrl.text,
+                                );
+                                setModalState(() => restoring = false);
+                                if (msg.startsWith('Success')) {
+                                  if (ctx.mounted) Navigator.pop(ctx);
+                                  _showSnack(msg);
+                                } else {
+                                  _showSnack(msg, isWarning: true);
+                                }
+                              },
+                        child: Text(
+                          restoring ? '...' : 'Restore',
+                          style: const TextStyle(color: Colors.black, fontWeight: FontWeight.w800),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            );
+          },
+        );
+      },
     );
   }
 
@@ -454,6 +709,7 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
   void dispose() {
     _urlPollTimer?.cancel();
     _voucherController.dispose();
+    _inviteController.dispose();
     _engine.dispose();
     super.dispose();
   }
@@ -479,10 +735,7 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
                         backgroundColor: Colors.transparent,
                       ),
                     Expanded(
-                      child: Listener(
-                        onPointerDown: (_) => _engine.registerWebInteraction(),
-                        child: WebViewWidget(controller: _webController),
-                      ),
+                      child: WebViewWidget(controller: _webController),
                     ),
                   ],
                 ),
@@ -494,9 +747,9 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
                     child: _buildSyncDrawer(),
                   ),
                 Positioned(
-                  left: 12,
-                  right: 12,
-                  bottom: 12,
+                  left: 10,
+                  right: 10,
+                  bottom: 66,
                   child: _buildFloatingEarningPill(isNegative),
                 ),
               ],
@@ -595,123 +848,272 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
             ? 'Tap Circle: OFF to go LIVE'
             : 'Need 30 Coins');
 
-    return Material(
-      color: const Color(0xFF14141C),
-      elevation: 12,
-      borderRadius: BorderRadius.circular(16),
-      child: Container(
-        padding: const EdgeInsets.all(14),
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(16),
-          border: Border.all(color: Colors.white12),
-        ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+    return ConstrainedBox(
+      constraints: BoxConstraints(
+        maxHeight: MediaQuery.of(context).size.height * 0.66,
+      ),
+      child: Material(
+        color: const Color(0xFF14141C),
+        elevation: 12,
+        borderRadius: BorderRadius.circular(16),
+        child: Container(
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(color: Colors.white12),
+          ),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text(
-                  'Live Mutual Circle',
-                  style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
-                ),
                 Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    GestureDetector(
-                      onTap: () => _engine.toggleAutoCircle(),
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                        decoration: BoxDecoration(
-                          color: (_engine.autoCircle ? const Color(0xFFFFB300) : Colors.white12)
-                              .withOpacity(0.22),
-                          borderRadius: BorderRadius.circular(10),
-                          border: Border.all(
-                            color: _engine.autoCircle ? const Color(0xFFFFB300) : Colors.white24,
+                    const Text(
+                      'Live Mutual Circle',
+                      style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
+                    ),
+                    Row(
+                      children: [
+                        GestureDetector(
+                          onTap: () => _engine.toggleAutoCircle(),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                            decoration: BoxDecoration(
+                              color: (_engine.autoCircle ? const Color(0xFFFFB300) : Colors.white12)
+                                  .withOpacity(0.22),
+                              borderRadius: BorderRadius.circular(10),
+                              border: Border.all(
+                                color: _engine.autoCircle ? const Color(0xFFFFB300) : Colors.white24,
+                              ),
+                            ),
+                            child: Text(
+                              _engine.autoCircle ? 'Circle: ON' : 'Circle: OFF',
+                              style: TextStyle(
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.w700,
+                                color: _engine.autoCircle ? const Color(0xFFFFD54F) : Colors.white60,
+                              ),
+                            ),
                           ),
                         ),
-                        child: Text(
-                          _engine.autoCircle ? 'Circle: ON' : 'Circle: OFF',
-                          style: TextStyle(
-                            fontSize: 10.5,
-                            fontWeight: FontWeight.w700,
-                            color: _engine.autoCircle ? const Color(0xFFFFD54F) : Colors.white60,
+                        const SizedBox(width: 6),
+                        GestureDetector(
+                          onTap: () => _engine.retryCloudSync(),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                            decoration: BoxDecoration(
+                              color: (_engine.isCloudSynced ? const Color(0xFF00C853) : Colors.grey)
+                                  .withOpacity(0.18),
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            child: Text(
+                              _engine.syncStatus,
+                              style: TextStyle(
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.w600,
+                                color: _engine.isCloudSynced ? const Color(0xFF00E676) : Colors.white70,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  'Trust: ${_engine.trustScore}%  •  Creators: ${_engine.liveCreatorsCount}  •  $statusLabel',
+                  style: const TextStyle(fontSize: 11, color: Colors.white60),
+                ),
+                const Divider(height: 16, color: Colors.white12),
+                ..._platforms.map((p) {
+                  final handle = _engine.syncedHandles[p.name] ?? '';
+                  return Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 4),
+                    child: Row(
+                      children: [
+                        Icon(p.icon, size: 16, color: p.accent),
+                        const SizedBox(width: 8),
+                        Text(p.name, style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600)),
+                        const Spacer(),
+                        if (handle.isNotEmpty) ...[
+                          Text(
+                            handle,
+                            style: const TextStyle(fontSize: 11.5, color: Color(0xFF00E676)),
+                          ),
+                          const SizedBox(width: 6),
+                        ],
+                        GestureDetector(
+                          onTap: () => _openSetHandleDialog(p),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+                            decoration: BoxDecoration(
+                              color: handle.isEmpty ? Colors.white10 : const Color(0x2600E676),
+                              borderRadius: BorderRadius.circular(10),
+                              border: Border.all(color: Colors.white12),
+                            ),
+                            child: Text(
+                              handle.isEmpty ? 'Set' : (userLive ? 'LIVE' : 'Edit'),
+                              style: TextStyle(
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.w700,
+                                color: handle.isEmpty ? Colors.white70 : const Color(0xFF00E676),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  );
+                }),
+                const Divider(height: 18, color: Colors.white12),
+                Row(
+                  children: [
+                    Expanded(
+                      child: GestureDetector(
+                        onTap: _openRecoveryPinDialog,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF1C1C26),
+                            borderRadius: BorderRadius.circular(12),
+                            border: Border.all(color: Colors.white12),
+                          ),
+                          child: Row(
+                            children: [
+                              const Icon(Icons.lock_reset_rounded, size: 15, color: Color(0xFFFFD54F)),
+                              const SizedBox(width: 6),
+                              Text(
+                                _engine.recoveryPin.isEmpty
+                                    ? 'Set 4-Digit PIN'
+                                    : 'PIN: ${_engine.recoveryPin}',
+                                style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700),
+                              ),
+                            ],
                           ),
                         ),
                       ),
                     ),
-                    const SizedBox(width: 6),
-                    GestureDetector(
-                      onTap: () => _engine.retryCloudSync(),
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                        decoration: BoxDecoration(
-                          color: (_engine.isCloudSynced ? const Color(0xFF00C853) : Colors.grey)
-                              .withOpacity(0.18),
-                          borderRadius: BorderRadius.circular(10),
-                        ),
-                        child: Text(
-                          _engine.syncStatus,
-                          style: TextStyle(
-                            fontSize: 10.5,
-                            fontWeight: FontWeight.w600,
-                            color: _engine.isCloudSynced ? const Color(0xFF00E676) : Colors.white70,
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: GestureDetector(
+                        onTap: () {
+                          Clipboard.setData(ClipboardData(text: _engine.myInviteCode));
+                          _showSnack('Invite Code copied: ${_engine.myInviteCode} (+50 Coins per friend!)');
+                        },
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF1C1C26),
+                            borderRadius: BorderRadius.circular(12),
+                            border: Border.all(color: Colors.white12),
+                          ),
+                          child: Row(
+                            children: [
+                              const Icon(Icons.card_giftcard_rounded, size: 15, color: Color(0xFF00E676)),
+                              const SizedBox(width: 6),
+                              Expanded(
+                                child: Text(
+                                  'Invite: ${_engine.myInviteCode}',
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700),
+                                ),
+                              ),
+                            ],
                           ),
                         ),
                       ),
                     ),
                   ],
                 ),
-              ],
-            ),
-            const SizedBox(height: 8),
-            Text(
-              'Trust: ${_engine.trustScore}%  •  Creators: ${_engine.liveCreatorsCount}  •  $statusLabel',
-              style: const TextStyle(fontSize: 11, color: Colors.white60),
-            ),
-            const Divider(height: 16, color: Colors.white12),
-            ..._platforms.map((p) {
-              final handle = _engine.syncedHandles[p.name] ?? '';
-              return Padding(
-                padding: const EdgeInsets.symmetric(vertical: 4),
-                child: Row(
-                  children: [
-                    Icon(p.icon, size: 16, color: p.accent),
-                    const SizedBox(width: 8),
-                    Text(p.name, style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600)),
-                    const Spacer(),
-                    if (handle.isEmpty)
-                      const Text(
-                        'Open profile to sync',
-                        style: TextStyle(fontSize: 11.5, color: Colors.white38),
-                      )
-                    else ...[
-                      Text(
-                        handle,
-                        style: const TextStyle(fontSize: 12, color: Color(0xFF00E676)),
-                      ),
-                      const SizedBox(width: 8),
-                      Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                        decoration: BoxDecoration(
-                          color: userLive ? const Color(0x2600E676) : Colors.white10,
-                          borderRadius: BorderRadius.circular(10),
+                if (!_engine.referralRewardGranted && _engine.referredByCode.isEmpty) ...[
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: SizedBox(
+                          height: 36,
+                          child: TextField(
+                            controller: _inviteController,
+                            textCapitalization: TextCapitalization.characters,
+                            style: const TextStyle(fontSize: 12, color: Colors.white),
+                            decoration: InputDecoration(
+                              hintText: 'Friend Invite Code (SS-XXXXXX)',
+                              hintStyle: const TextStyle(color: Colors.white38, fontSize: 11),
+                              filled: true,
+                              fillColor: const Color(0xFF1B1B24),
+                              contentPadding: const EdgeInsets.symmetric(horizontal: 10),
+                              border: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(10),
+                                borderSide: BorderSide.none,
+                              ),
+                            ),
+                          ),
                         ),
-                        child: Text(
-                          userLive ? 'LIVE' : '30+ Coins',
-                          style: TextStyle(
-                            fontSize: 10,
-                            fontWeight: FontWeight.w800,
-                            color: userLive ? const Color(0xFF00E676) : Colors.white54,
+                      ),
+                      const SizedBox(width: 6),
+                      GestureDetector(
+                        onTap: () async {
+                          final msg = await _engine.applyInviteCode(_inviteController.text);
+                          _inviteController.clear();
+                          _showSnack(msg, isWarning: !msg.contains('Bonus') && !msg.contains('linked'));
+                        },
+                        child: Container(
+                          height: 36,
+                          padding: const EdgeInsets.symmetric(horizontal: 12),
+                          alignment: Alignment.center,
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF00C853),
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                          child: const Text(
+                            '+50 Claim',
+                            style: TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: Colors.white),
                           ),
                         ),
                       ),
                     ],
-                  ],
+                  ),
+                ],
+                const Divider(height: 18, color: Colors.white12),
+                const Text(
+                  'Live Activity History',
+                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: Colors.white70),
                 ),
-              );
-            }),
-          ],
+                const SizedBox(height: 6),
+                if (_engine.activityLogs.isEmpty)
+                  const Text(
+                    'No transfers yet — watch a video or go LIVE to see real-time logs.',
+                    style: TextStyle(fontSize: 11, color: Colors.white38),
+                  )
+                else
+                  ..._engine.activityLogs.take(6).map((log) {
+                    final isGain = log.startsWith('+');
+                    return Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 2.5),
+                      child: Row(
+                        children: [
+                          Icon(
+                            isGain ? Icons.arrow_downward_rounded : Icons.arrow_upward_rounded,
+                            size: 13,
+                            color: isGain ? const Color(0xFF00E676) : const Color(0xFFFFB300),
+                          ),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Text(
+                              log,
+                              style: const TextStyle(fontSize: 11, color: Colors.white70),
+                            ),
+                          ),
+                        ],
+                      ),
+                    );
+                  }),
+              ],
+            ),
+          ),
         ),
       ),
     );
@@ -724,7 +1126,7 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
         : 'Open a video to earn';
 
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
       decoration: BoxDecoration(
         color: const Color(0xEE121218),
         borderRadius: BorderRadius.circular(28),
@@ -749,19 +1151,19 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
                     Text(
                       '${_engine.coins} Coins',
                       style: TextStyle(
-                        fontSize: 13.5,
+                        fontSize: 13,
                         fontWeight: FontWeight.w800,
                         color: isNegative ? const Color(0xFFFF5252) : Colors.white,
                       ),
                     ),
-                    const SizedBox(width: 4),
+                    const SizedBox(width: 3),
                     const Icon(Icons.add_circle, size: 13, color: Color(0xFF00E676)),
                   ],
                 ),
                 Text(
                   subStatusText,
                   style: TextStyle(
-                    fontSize: 10.5,
+                    fontSize: 10,
                     fontWeight: FontWeight.w600,
                     color: _engine.isWatchingEligibleContent ? _active.accent : Colors.white54,
                   ),
@@ -776,22 +1178,32 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
             unlocked: _engine.canLikeOrComment,
             active: _engine.likedCurrent,
             onTap: () async {
+              final wasLiked = _engine.likedCurrent;
               final msg = await _engine.toggleLike();
-              if (msg != null) _showSnack(msg, isWarning: msg.contains('-200'));
+              if (msg != null) {
+                _showSnack(msg, isWarning: msg.contains('-200'));
+              } else if (!wasLiked) {
+                await _triggerWebAutoEngage(isSubscribe: false);
+              }
             },
           ),
-          const SizedBox(width: 6),
+          const SizedBox(width: 5),
           _actionChip(
             label: 'Sub',
             icon: _engine.subscribedCurrent ? Icons.check_circle : Icons.person_add_alt_1,
             unlocked: _engine.canSubscribeOrFollow,
             active: _engine.subscribedCurrent,
             onTap: () async {
+              final wasSubbed = _engine.subscribedCurrent;
               final msg = await _engine.toggleSubscribe();
-              if (msg != null) _showSnack(msg, isWarning: msg.contains('-200'));
+              if (msg != null) {
+                _showSnack(msg, isWarning: msg.contains('-200'));
+              } else if (!wasSubbed) {
+                await _triggerWebAutoEngage(isSubscribe: true);
+              }
             },
           ),
-          const SizedBox(width: 6),
+          const SizedBox(width: 5),
           GestureDetector(
             onTap: _engine.sessionReward > 0
                 ? () async {
@@ -807,19 +1219,32 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
                   }
                 : null,
             child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
               decoration: BoxDecoration(
                 color: _engine.sessionReward > 0 ? _active.accent : Colors.white12,
-                borderRadius: BorderRadius.circular(20),
+                borderRadius: BorderRadius.circular(18),
               ),
               child: Text(
                 '+${_engine.sessionReward}',
                 style: TextStyle(
-                  fontSize: 12,
+                  fontSize: 11.5,
                   fontWeight: FontWeight.w800,
                   color: _engine.sessionReward > 0 ? Colors.white : Colors.white38,
                 ),
               ),
+            ),
+          ),
+          const SizedBox(width: 5),
+          GestureDetector(
+            onTap: _handleSkipNext,
+            child: Container(
+              padding: const EdgeInsets.all(6),
+              decoration: BoxDecoration(
+                color: Colors.white10,
+                borderRadius: BorderRadius.circular(18),
+                border: Border.all(color: Colors.white12),
+              ),
+              child: const Icon(Icons.skip_next_rounded, size: 16, color: Colors.white),
             ),
           ),
         ],
@@ -837,7 +1262,7 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
     return GestureDetector(
       onTap: onTap,
       child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
         decoration: BoxDecoration(
           color: active
               ? _active.accent.withOpacity(0.25)
@@ -851,14 +1276,14 @@ class _StreamHomeScreenState extends State<StreamHomeScreen> {
           children: [
             Icon(
               unlocked ? icon : Icons.lock_outline,
-              size: 13,
+              size: 12.5,
               color: active ? _active.accent : (unlocked ? Colors.white : Colors.white38),
             ),
-            const SizedBox(width: 4),
+            const SizedBox(width: 3),
             Text(
               label,
               style: TextStyle(
-                fontSize: 11.5,
+                fontSize: 11,
                 fontWeight: FontWeight.w600,
                 color: unlocked ? Colors.white : Colors.white38,
               ),
