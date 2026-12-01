@@ -91,7 +91,7 @@ class CoinEngine extends ChangeNotifier {
 
   PoolCreator? activeCreator;
   int liveCreatorsCount = 0;
-  final Set<String> _viewedCreatorUids = {};
+  final Set<String> _viewedCreatorKeys = {};
   List<String> activityLogs = [];
 
   void Function(ClaimResult result)? onAutoClaimed;
@@ -169,6 +169,17 @@ class CoinEngine extends ChangeNotifier {
       if (val.isNotEmpty) return val;
     }
     return myInviteCode;
+  }
+
+  String _handleKey(String platform, String handle) {
+    return '${platform.toLowerCase()}:${handle.trim().toLowerCase()}';
+  }
+
+  Future<void> _markCreatorViewed(PoolCreator creator) async {
+    _viewedCreatorKeys.add(creator.uid);
+    _viewedCreatorKeys.add(_handleKey(creator.platform, creator.handle));
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setStringList('ss_viewed_creators', _viewedCreatorKeys.toList());
   }
 
   Future<void> toggleAutoCircle() async {
@@ -260,6 +271,11 @@ class CoinEngine extends ChangeNotifier {
     referredByCode = prefs.getString('ss_referred_by') ?? '';
     referralRewardGranted = prefs.getBool('ss_ref_granted') ?? false;
     activityLogs = prefs.getStringList('ss_activity_logs') ?? [];
+
+    final savedViewed = prefs.getStringList('ss_viewed_creators') ?? [];
+    _viewedCreatorKeys
+      ..clear()
+      ..addAll(savedViewed);
 
     bool cleanedAny = false;
     for (final key in syncedHandles.keys) {
@@ -458,12 +474,13 @@ class CoinEngine extends ChangeNotifier {
       await _ensureFirebaseReady();
       final snap = await FirebaseFirestore.instance
           .collection('users')
-          .limit(100)
+          .limit(120)
           .get()
           .timeout(const Duration(seconds: 15));
 
       final List<PoolCreator> activeList = [];
-      final myOwnHandle = (syncedHandles[platform] ?? '').toLowerCase();
+      final Set<String> seenHandlesInPool = {};
+      final myOwnHandle = (syncedHandles[platform] ?? '').trim().toLowerCase();
 
       for (final doc in snap.docs) {
         if (doc.id == deviceUid) continue;
@@ -475,9 +492,12 @@ class CoinEngine extends ChangeNotifier {
         if (data['syncedHandles'] is Map) {
           final handlesMap = Map<String, dynamic>.from(data['syncedHandles']);
           final handle = (handlesMap[platform] ?? '').toString().trim();
+          final lowerHandle = handle.toLowerCase();
           if (handle.isNotEmpty &&
-              !_invalidHandles.contains(handle.toLowerCase()) &&
-              handle.toLowerCase() != myOwnHandle) {
+              !_invalidHandles.contains(lowerHandle) &&
+              lowerHandle != myOwnHandle &&
+              !seenHandlesInPool.contains(lowerHandle)) {
+            seenHandlesInPool.add(lowerHandle);
             String savedUrl = '';
             if (data['syncedUrls'] is Map) {
               final urlsMap = Map<String, dynamic>.from(data['syncedUrls']);
@@ -496,21 +516,34 @@ class CoinEngine extends ChangeNotifier {
         }
       }
 
+      activeList.sort((a, b) => a.handle.toLowerCase().compareTo(b.handle.toLowerCase()));
       liveCreatorsCount = activeList.length;
 
       if (!autoCircle || activeList.isEmpty) {
         activeCreator = null;
         isWatchingEligibleContent = false;
       } else {
-        var unseen = activeList.where((c) => !_viewedCreatorUids.contains(c.uid)).toList();
+        final previousHandle = activeCreator?.handle.toLowerCase() ?? '';
+        var unseen = activeList
+            .where((c) =>
+                !_viewedCreatorKeys.contains(c.uid) &&
+                !_viewedCreatorKeys.contains(_handleKey(platform, c.handle)))
+            .toList();
+
         if (unseen.isEmpty) {
-          // Reset viewed set for this platform so all creators continue rotating
           for (final c in activeList) {
-            _viewedCreatorUids.remove(c.uid);
+            _viewedCreatorKeys.remove(c.uid);
+            _viewedCreatorKeys.remove(_handleKey(platform, c.handle));
           }
-          unseen = activeList;
+          unseen = List<PoolCreator>.from(activeList);
+          if (unseen.length > 1 && previousHandle.isNotEmpty) {
+            unseen.removeWhere((c) => c.handle.toLowerCase() == previousHandle);
+          }
+          final prefs = await SharedPreferences.getInstance();
+          await prefs.setStringList('ss_viewed_creators', _viewedCreatorKeys.toList());
         }
-        activeCreator = unseen[Random().nextInt(unseen.length)];
+
+        activeCreator = unseen.first;
         isWatchingEligibleContent = true;
       }
     } catch (_) {
@@ -524,7 +557,7 @@ class CoinEngine extends ChangeNotifier {
 
   Future<PoolCreator?> skipToNextCreator(String currentPlatform) async {
     if (activeCreator != null) {
-      _viewedCreatorUids.add(activeCreator!.uid);
+      await _markCreatorViewed(activeCreator!);
     }
     resetSessionForNewVideo();
     return await loadPoolForPlatform(currentPlatform);
@@ -758,7 +791,7 @@ class CoinEngine extends ChangeNotifier {
 
     bool transferredFromCreator = false;
     if (supportedCreator != null) {
-      _viewedCreatorUids.add(supportedCreator.uid);
+      await _markCreatorViewed(supportedCreator);
       final viewerTag = _myPrimaryTag();
       final actionDesc = wasSubbed
           ? 'watched & subbed'
