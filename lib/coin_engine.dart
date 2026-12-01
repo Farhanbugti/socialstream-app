@@ -180,6 +180,11 @@ class CoinEngine extends ChangeNotifier {
   bool _checkEligibleUrl(String platform, String url) {
     if (activeCreator != null) return true;
     final lower = url.toLowerCase();
+    if (lower.contains('accounts.google.') ||
+        lower.contains('signin') ||
+        lower.contains('login')) {
+      return false;
+    }
     if (lower.contains('/watch') ||
         lower.contains('/shorts') ||
         lower.contains('/reel') ||
@@ -334,7 +339,7 @@ class CoinEngine extends ChangeNotifier {
           final map = Map<String, dynamic>.from(data['syncedHandles']);
           for (final k in syncedHandles.keys) {
             final val = (map[k] ?? '').toString();
-            if (val.isNotEmpty && !_invalidHandles.contains(val.toLowerCase())) {
+            if (!_invalidHandles.contains(val.toLowerCase())) {
               syncedHandles[k] = val;
               await prefs.setString('ss_handle_$k', val);
             }
@@ -344,10 +349,8 @@ class CoinEngine extends ChangeNotifier {
           final urlMap = Map<String, dynamic>.from(data['syncedUrls']);
           for (final k in syncedUrls.keys) {
             final u = (urlMap[k] ?? '').toString();
-            if (u.isNotEmpty) {
-              syncedUrls[k] = u;
-              await prefs.setString('ss_url_$k', u);
-            }
+            syncedUrls[k] = u;
+            await prefs.setString('ss_url_$k', u);
           }
         }
         await prefs.setInt('ss_coins', coins);
@@ -445,6 +448,8 @@ class CoinEngine extends ChangeNotifier {
           .timeout(const Duration(seconds: 15));
 
       final List<PoolCreator> activeList = [];
+      final myOwnHandle = (syncedHandles[platform] ?? '').toLowerCase();
+
       for (final doc in snap.docs) {
         if (doc.id == deviceUid) continue;
         final data = doc.data();
@@ -455,7 +460,9 @@ class CoinEngine extends ChangeNotifier {
         if (data['syncedHandles'] is Map) {
           final handlesMap = Map<String, dynamic>.from(data['syncedHandles']);
           final handle = (handlesMap[platform] ?? '').toString().trim();
-          if (handle.isNotEmpty && !_invalidHandles.contains(handle.toLowerCase())) {
+          if (handle.isNotEmpty &&
+              !_invalidHandles.contains(handle.toLowerCase()) &&
+              handle.toLowerCase() != myOwnHandle) {
             String savedUrl = '';
             if (data['syncedUrls'] is Map) {
               final urlsMap = Map<String, dynamic>.from(data['syncedUrls']);
@@ -475,12 +482,11 @@ class CoinEngine extends ChangeNotifier {
       }
 
       liveCreatorsCount = activeList.length;
-      if (activeList.isEmpty) {
+      final unseen = activeList.where((c) => !_viewedCreatorUids.contains(c.uid)).toList();
+      if (unseen.isEmpty) {
         activeCreator = null;
       } else {
-        final unseen = activeList.where((c) => !_viewedCreatorUids.contains(c.uid)).toList();
-        final pool = unseen.isNotEmpty ? unseen : activeList;
-        activeCreator = pool[Random().nextInt(pool.length)];
+        activeCreator = unseen[Random().nextInt(unseen.length)];
         isWatchingEligibleContent = true;
       }
     } catch (_) {
@@ -799,6 +805,13 @@ class CoinEngine extends ChangeNotifier {
       await _persist();
       return 'Anti-Cheat: -200 coins for unfollowing!';
     }
+  }
+
+  Future<void> clearSyncedHandle(String platform) async {
+    syncedHandles[platform] = '';
+    syncedUrls[platform] = '';
+    notifyListeners();
+    await _persist();
   }
 
   Future<String?> updateSyncedHandle(String platform, String rawHandle, String profileUrl) async {
