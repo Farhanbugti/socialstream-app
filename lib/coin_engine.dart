@@ -153,8 +153,8 @@ class CoinEngine extends ChangeNotifier {
   }
 
   int get sessionReward => (baseCoins * multiplier).round();
-  bool get canLikeOrComment => watchSeconds >= likeUnlockSeconds;
-  bool get canSubscribeOrFollow => watchSeconds >= subUnlockSeconds;
+  bool get canLikeOrComment => autoCircle && watchSeconds >= likeUnlockSeconds;
+  bool get canSubscribeOrFollow => autoCircle && watchSeconds >= subUnlockSeconds;
   bool get isUserLiveInPool => autoCircle && coins >= minPoolCoins;
 
   void _addLocalLog(String entry) {
@@ -171,13 +171,21 @@ class CoinEngine extends ChangeNotifier {
     return myInviteCode;
   }
 
-  void toggleAutoCircle() async {
+  Future<void> toggleAutoCircle() async {
     autoCircle = !autoCircle;
+    if (!autoCircle) {
+      activeCreator = null;
+      isWatchingEligibleContent = false;
+      watchSeconds = 0;
+      likedCurrent = false;
+      subscribedCurrent = false;
+    }
     notifyListeners();
     await _persist();
   }
 
   bool _checkEligibleUrl(String platform, String url) {
+    if (!autoCircle) return false;
     if (activeCreator != null) return true;
     final lower = url.toLowerCase();
     if (lower.contains('accounts.google.') ||
@@ -208,6 +216,13 @@ class CoinEngine extends ChangeNotifier {
 
   Future<void> onWebUrlUpdated(String platform, String url) async {
     activePlatform = platform;
+    if (!autoCircle) {
+      _currentContentUrl = url;
+      isWatchingEligibleContent = false;
+      notifyListeners();
+      return;
+    }
+
     final lower = url.toLowerCase();
     final detectedShort = platform == 'TikTok' ||
         lower.contains('/shorts') ||
@@ -443,7 +458,7 @@ class CoinEngine extends ChangeNotifier {
       await _ensureFirebaseReady();
       final snap = await FirebaseFirestore.instance
           .collection('users')
-          .limit(60)
+          .limit(100)
           .get()
           .timeout(const Duration(seconds: 15));
 
@@ -482,10 +497,19 @@ class CoinEngine extends ChangeNotifier {
       }
 
       liveCreatorsCount = activeList.length;
-      final unseen = activeList.where((c) => !_viewedCreatorUids.contains(c.uid)).toList();
-      if (unseen.isEmpty) {
+
+      if (!autoCircle || activeList.isEmpty) {
         activeCreator = null;
+        isWatchingEligibleContent = false;
       } else {
+        var unseen = activeList.where((c) => !_viewedCreatorUids.contains(c.uid)).toList();
+        if (unseen.isEmpty) {
+          // Reset viewed set for this platform so all creators continue rotating
+          for (final c in activeList) {
+            _viewedCreatorUids.remove(c.uid);
+          }
+          unseen = activeList;
+        }
         activeCreator = unseen[Random().nextInt(unseen.length)];
         isWatchingEligibleContent = true;
       }
@@ -683,7 +707,7 @@ class CoinEngine extends ChangeNotifier {
   void startTimer() {
     _timer?.cancel();
     _timer = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (_isClaiming || !isWatchingEligibleContent) return;
+      if (!autoCircle || _isClaiming || !isWatchingEligibleContent) return;
       if (watchSeconds < targetSeconds) {
         watchSeconds++;
         notifyListeners();
@@ -776,6 +800,7 @@ class CoinEngine extends ChangeNotifier {
   }
 
   Future<String?> toggleLike() async {
+    if (!autoCircle) return 'Turn Circle ON to earn & unlock Like';
     if (!canLikeOrComment) return 'Watch ${likeUnlockSeconds}s to unlock Like & Comment';
     if (!likedCurrent) {
       likedCurrent = true;
@@ -792,6 +817,7 @@ class CoinEngine extends ChangeNotifier {
   }
 
   Future<String?> toggleSubscribe() async {
+    if (!autoCircle) return 'Turn Circle ON to earn & unlock Sub';
     if (!canSubscribeOrFollow) return 'Watch ${subUnlockSeconds}s to unlock Sub & Follow';
     if (!subscribedCurrent) {
       subscribedCurrent = true;
@@ -836,7 +862,7 @@ class CoinEngine extends ChangeNotifier {
         return '$platform synced ($clean) — LIVE in Circle!';
       }
       if (coins >= minPoolCoins && !autoCircle) {
-        return '$platform synced ($clean) — Tap Circle: OFF in Sync to go LIVE!';
+        return '$platform synced ($clean) — Turn Circle ON to go LIVE!';
       }
       return '$platform synced ($clean) — Earn 30 Coins to go LIVE!';
     }
